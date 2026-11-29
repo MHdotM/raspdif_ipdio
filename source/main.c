@@ -21,10 +21,12 @@
 
 #define TAG "MAIN"
 
-// Silent digital-zero carrier lead-in (ms) so the S/PDIF receiver locks PLL & channel status cleanly
+// Silent muted (validity=1) carrier lead-in (ms) when locking a new rate
 #define ALOOP_PREROLL_MS 180
-// Short linear micro-fade-in (ms) on stream start to eliminate step-edge clicks (bit-perfect thereafter)
+// Short linear micro-fade-in (ms) on first non-zero sample (bit-perfect thereafter)
 #define ALOOP_FADE_IN_MS 15
+// Default idle carrier rate in --alsa DVD-player mode when -r is not specified
+#define ALOOP_DEFAULT_IDLE_RATE 48000U
 
 static struct
 {
@@ -50,6 +52,7 @@ typedef struct raspdif_arguments_t
   bool verbose;
   bool keep_alive;
   bool pcm_disable;
+  bool rate_specified;
   int dma_channel; // -1 = model default
   double sample_rate;
   raspdif_format_t format;
@@ -61,10 +64,10 @@ const char* argp_program_bug_address = "https://github.com/mill1000/raspdif/issu
 static struct argp_option options[] = {
   {"alsa", 'a', "DEVICE", 0, "Read directly from ALSA snd-aloop capture device (e.g. hw:Loopback,1,0) with automatic sample rate switching."},
   {"input", 'i', "INPUT_FILE", 0, "Read data from file instead of stdin."},
-  {"rate", 'r', "RATE", 0, "Set audio sample rate (file/stdin mode). Default: 44.1 kHz"},
+  {"rate", 'r', "RATE", 0, "Set sample rate (file/stdin mode, or initial idle carrier rate in --alsa mode)."},
   {"format", 'f', "FORMAT", 0, "Set audio sample format to s16le or s24le (file/stdin mode). Default: s16le"},
   {"no-keep-alive", 'k', 0, 0, "Don't send silent noise during underrun (file/stdin mode)."},
-  {"disable-pcm-on-idle", 'd', 0, 0, "Disable PCM during underrun (file/stdin mode)."},
+  {"disable-pcm-on-idle", 'd', 0, 0, "Disable S/PDIF carrier on idle/underrun instead of keeping digital-zero lock."},
   {"dma-channel", 'c', "CHANNEL", 0, "DMA channel to use. Default: 10 on Pi 4, 13 otherwise"},
   {"verbose", 'v', 0, 0, "Enable debug messages."},
   {0},
@@ -94,6 +97,7 @@ static error_t parse_opt(int key, char* arg, struct argp_state* state)
       break;
     case 'r':
       arguments->sample_rate = strtod(arg, NULL);
+      arguments->rate_specified = true;
       break;
     case 'v':
       arguments->verbose = true;
@@ -197,7 +201,6 @@ static void raspdif_hw_init(dma_channel_t dma_channel)
   raspdif.control.virtual = v_control;
   raspdif.hw_initialized = true;
 
-  // Configure GPIO 21 as PCM DOUT via AF0
   gpio_configuration_t gpio_config;
   gpio_config.event_detect = gpio_event_detect_none;
   gpio_config.function = gpio_function_af0;
@@ -308,14 +311,30 @@ static bool raspdif_buffer_samples(raspdif_buffer_t* buffer, spdif_block_t* bloc
   return raspdif_buffer_samples_ex(buffer, block, bit_depth, sample_a, sample_b, false);
 }
 
+static raspdif_buffer_t g_preroll_cache[RASPDIF_BUFFER_COUNT];
+
+static void raspdif_fill_buffer_mem(raspdif_buffer_t* dst, uint8_t slot, spdif_block_t* block, spdif_sample_depth_t depth, bool invalid)
+{
+  uint8_t fi = (uint8_t)((slot * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
+  for (uint32_t idx = 0; idx < RASPDIF_BUFFER_SIZE; idx++)
+  {
+    spdif_frame_t* frame = &block->frames[fi];
+    uint64_t code_a = spdif_build_subframe_ex(&frame->a, fi == 0 ? spdif_preamble_b : spdif_preamble_m, depth, 0, invalid);
+    dst->sample[idx].a.msb = (uint32_t)(code_a >> 32);
+    dst->sample[idx].a.lsb = (uint32_t)code_a;
+
+    uint64_t code_b = spdif_build_subframe_ex(&frame->b, spdif_preamble_w, depth, 0, invalid);
+    dst->sample[idx].b.msb = (uint32_t)(code_b >> 32);
+    dst->sample[idx].b.lsb = (uint32_t)code_b;
+
+    fi = (uint8_t)((fi + 1) % SPDIF_FRAME_COUNT);
+  }
+}
+
 static void raspdif_fill_silent_slot(uint8_t slot, spdif_block_t* block, spdif_sample_depth_t depth, bool invalid)
 {
-  raspdif.frame_index = (uint8_t)((slot * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
-  raspdif.buffer_pos = 0;
-  raspdif_buffer_t* buf = &raspdif.control.virtual->buffers[slot];
-  while (!raspdif_buffer_samples_ex(buf, block, depth, 0, 0, invalid))
-  {
-  }
+  raspdif_fill_buffer_mem(&g_preroll_cache[slot], slot, block, depth, invalid);
+  memcpy(&raspdif.control.virtual->buffers[slot], &g_preroll_cache[slot], sizeof(raspdif_buffer_t));
 }
 
 static int32_t raspdif_parse_sample(raspdif_format_t format, const uint8_t* buffer)
@@ -573,7 +592,11 @@ static int32_t aloop_parse_sample(snd_pcm_format_t fmt, const uint8_t* p)
 
 static bool aloop_state_changed(const aloop_state_t* a, const aloop_state_t* b)
 {
-  return !b->active || b->rate != a->rate || b->format != a->format || b->channels != a->channels;
+  if (a->active != b->active)
+    return true;
+  if (!b->active)
+    return false;
+  return b->rate != a->rate || b->format != a->format || b->channels != a->channels;
 }
 
 static bool aloop_wait_preroll(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev,
@@ -604,9 +627,12 @@ static bool aloop_wait_preroll(snd_ctl_t* ctl, unsigned int dev, unsigned int su
         if (snd_ctl_poll_descriptors_revents(ctl, pfds, (unsigned int)nfds, &revents) == 0 && (revents & POLLIN))
         {
           aloop_drain_ctl_events(ctl);
-          aloop_state_t cur;
-          if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
-            return false;
+          if (expected != NULL)
+          {
+            aloop_state_t cur;
+            if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
+              return false;
+          }
         }
       }
     }
@@ -616,6 +642,93 @@ static bool aloop_wait_preroll(snd_ctl_t* ctl, unsigned int dev, unsigned int su
     }
   }
   return false;
+}
+
+/* Seamlessly overwrite all 3 live DMA buffers behind the active DMA slot without stopping the carrier */
+static bool raspdif_transition_live_buffers(
+    snd_ctl_t* ctl, unsigned int dev, unsigned int subdev,
+    const aloop_state_t* expected,
+    spdif_block_t* block, spdif_sample_depth_t depth, bool invalid)
+{
+  uint8_t d0 = raspdif_get_dma_buffer_index();
+  raspdif_fill_silent_slot((uint8_t)((d0 + 1) % RASPDIF_BUFFER_COUNT), block, depth, invalid);
+  raspdif_fill_silent_slot((uint8_t)((d0 + 2) % RASPDIF_BUFFER_COUNT), block, depth, invalid);
+
+  while (g_running && bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[d0])
+  {
+    if (expected != NULL)
+    {
+      if (!aloop_wait_preroll(ctl, dev, subdev, expected, 5))
+        return false;
+    }
+    else
+    {
+      microsleep(5000);
+    }
+  }
+
+  if (!g_running)
+    return false;
+
+  raspdif_fill_silent_slot(d0, block, depth, invalid);
+  return true;
+}
+
+/* Lock (or re-lock) S/PDIF carrier to target rate/depth with validity=1 hardware mute preroll, ending on validity=0 digital zero */
+static bool raspdif_lock_carrier(
+    snd_ctl_t* ctl, unsigned int dev, unsigned int subdev,
+    const aloop_state_t* expected,
+    unsigned int rate, spdif_sample_depth_t depth,
+    spdif_block_t* block,
+    bool* carrier_active, unsigned int* carrier_rate, spdif_sample_depth_t* carrier_depth)
+{
+  // If switching away from an existing locked carrier, mute receiver via validity=1 BEFORE cutting old clock
+  if (*carrier_active)
+  {
+    raspdif_transition_live_buffers(ctl, dev, subdev, expected, block, *carrier_depth, true);
+    if (!g_running)
+      return false;
+    if (expected != NULL)
+    {
+      aloop_state_t cur;
+      if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
+        return false;
+    }
+  }
+
+  // Pre-encode all 3 new-rate muted preroll buffers in cached RAM BEFORE touching the running clock
+  spdif_block_t new_block;
+  memset(&new_block, 0, sizeof(new_block));
+  spdif_populate_channel_status(&new_block, (double)rate, depth);
+  for (uint8_t b = 0; b < RASPDIF_BUFFER_COUNT; b++)
+    raspdif_fill_buffer_mem(&g_preroll_cache[b], b, &new_block, depth, true);
+
+  *block = new_block;
+
+  // Fast clock/PCM switchover (~0.25 ms gap): copy buffer 0, start DMA+TX immediately, then copy buffers 1 & 2
+  if (!raspdif_stream_configure((double)rate))
+  {
+    *carrier_active = false;
+    return false;
+  }
+
+  memcpy(&raspdif.control.virtual->buffers[0], &g_preroll_cache[0], sizeof(raspdif_buffer_t));
+  bcm283x_dma_enable(raspdif.dma_channel, true);
+  microsleep(100);
+  bcm283x_pcm_enable(true, false);
+
+  for (uint8_t b = 1; b < RASPDIF_BUFFER_COUNT; b++)
+    memcpy(&raspdif.control.virtual->buffers[b], &g_preroll_cache[b], sizeof(raspdif_buffer_t));
+  raspdif.stream_running = true;
+  *carrier_active = true;
+  *carrier_rate = rate;
+  *carrier_depth = depth;
+
+  if (!aloop_wait_preroll(ctl, dev, subdev, expected, ALOOP_PREROLL_MS))
+    return false;
+
+  // Flip validity 1 -> 0 cleanly on pure digital zero so receiver unmutes onto silence
+  return raspdif_transition_live_buffers(ctl, dev, subdev, expected, block, depth, false);
 }
 
 static int aloop_open_capture(const char* pcm_name, const aloop_state_t* st,
@@ -818,7 +931,7 @@ static void aloop_encode_raw_buffer(
   }
 }
 
-static int run_alsa_loop(const char* alsa_spec)
+static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned int idle_rate)
 {
   char ctl_name[80];
   char pcm_name[96];
@@ -837,9 +950,15 @@ static int run_alsa_loop(const char* alsa_spec)
   if ((err = aloop_ctl_write_bool(ctl, dev, subdev, "PCM Notify", true)) < 0)
     LOGW(TAG, "Unable to enable 'PCM Notify' on %s (dev=%u, subdev=%u): %s.", ctl_name, dev, subdev, snd_strerror(err));
 
-  LOGI(TAG, "ALSA auto-rate mode ready on %s (ctl=%s, dev=%u, subdev=%u). S/PDIF idle.", pcm_name, ctl_name, dev, subdev);
+  LOGI(TAG, "ALSA auto-rate mode ready on %s (ctl=%s, dev=%u, subdev=%u, idle-carrier=%s).",
+       pcm_name, ctl_name, dev, subdev, disable_on_idle ? "off (-d)" : "digital-zero lock");
 
   spdif_block_t block;
+  memset(&block, 0, sizeof(block));
+
+  bool carrier_active = false;
+  unsigned int carrier_rate = 0;
+  spdif_sample_depth_t carrier_depth = spdif_sample_depth_16;
 
   while (g_running)
   {
@@ -854,6 +973,20 @@ static int run_alsa_loop(const char* alsa_spec)
 
     if (!st.active || st.rate < 22050 || st.rate > 192000 || st.channels < 1)
     {
+      // DVD-player mode (default): keep S/PDIF carrier locked with pure digital zero while idle
+      if (!disable_on_idle && !carrier_active)
+      {
+        aloop_state_t idle_expected = {0};
+        idle_expected.active = false;
+        LOGI(TAG, "Idle: locking S/PDIF carrier at %u Hz (digital zero).", idle_rate);
+        raspdif_lock_carrier(
+            ctl, dev, subdev, &idle_expected,
+            idle_rate, spdif_sample_depth_16,
+            &block, &carrier_active, &carrier_rate, &carrier_depth);
+        // Re-check immediately in case playback started during initial idle lock
+        continue;
+      }
+
       struct pollfd pfds[8];
       int nfds = snd_ctl_poll_descriptors_count(ctl);
       if (nfds > 0 && nfds <= 8)
@@ -868,73 +1001,53 @@ static int run_alsa_loop(const char* alsa_spec)
       continue;
     }
 
-    // 1) Determine S/PDIF bit depth & configure hardware for the new rate FIRST
+    // Active playback detected!
     size_t dummy_bytes = 2;
-    spdif_sample_depth_t init_depth = spdif_sample_depth_16;
-    if (!aloop_format_supported_native(st.format, &dummy_bytes, &init_depth))
-      init_depth = spdif_sample_depth_16;
+    spdif_sample_depth_t target_depth = spdif_sample_depth_16;
+    if (!aloop_format_supported_native(st.format, &dummy_bytes, &target_depth))
+      target_depth = spdif_sample_depth_16;
 
-    memset(&block, 0, sizeof(block));
-    spdif_populate_channel_status(&block, (double)st.rate, init_depth);
-
-    if (!raspdif_stream_configure((double)st.rate))
+    // 1) Re-lock carrier ONLY if carrier is off or sample rate / bit depth changed
+    if (!carrier_active || carrier_rate != st.rate || carrier_depth != target_depth)
     {
-      microsleep(100000);
-      continue;
-    }
+      LOGI(TAG, "Stream active: %u Hz, %s, %u ch -> locking S/PDIF %u-bit (preroll %d ms).",
+           st.rate, snd_pcm_format_name(st.format), st.channels,
+           (target_depth == spdif_sample_depth_24) ? 24U : 16U, ALOOP_PREROLL_MS);
 
-    // 2) Fill ALL 3 DMA buffers with digital-zero S/PDIF carrier with validity=1 (receiver DAC hardware mute during lock)
-    for (uint8_t b = 0; b < RASPDIF_BUFFER_COUNT; b++)
-      raspdif_fill_silent_slot(b, &block, init_depth, true);
-
-    // 3) Start DMA, let TX FIFO pre-fill cleanly (500 us), then enable PCM TX
-    bcm283x_dma_enable(raspdif.dma_channel, true);
-    microsleep(500);
-    bcm283x_pcm_enable(true, false);
-    raspdif.stream_running = true;
-
-    LOGI(TAG, "Stream active: %u Hz, %s, %u ch -> S/PDIF %u-bit (muted preroll %d ms).",
-         st.rate, snd_pcm_format_name(st.format), st.channels,
-         (init_depth == spdif_sample_depth_24) ? 24U : 16U, ALOOP_PREROLL_MS);
-
-    // 4) Transmit muted (validity=1) carrier so receiver PLL & channel status lock cleanly
-    if (!aloop_wait_preroll(ctl, dev, subdev, &st, ALOOP_PREROLL_MS))
-    {
-      raspdif_stream_stop();
-      LOGD(TAG, "Stream stopped/changed during muted preroll.");
-      continue;
-    }
-
-    // 4b) Flip validity 1 -> 0 cleanly on digital zero so receiver unmutes onto silence
-    uint8_t d0 = raspdif_get_dma_buffer_index();
-    raspdif_fill_silent_slot((uint8_t)((d0 + 1) % RASPDIF_BUFFER_COUNT), &block, init_depth, false);
-    raspdif_fill_silent_slot((uint8_t)((d0 + 2) % RASPDIF_BUFFER_COUNT), &block, init_depth, false);
-    bool preroll_aborted = false;
-    while (g_running && bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[d0])
-    {
-      if (!aloop_wait_preroll(ctl, dev, subdev, &st, 5))
+      if (!raspdif_lock_carrier(
+              ctl, dev, subdev, &st,
+              st.rate, target_depth,
+              &block, &carrier_active, &carrier_rate, &carrier_depth))
       {
-        preroll_aborted = true;
-        break;
+        if (disable_on_idle && carrier_active)
+        {
+          raspdif_stream_stop();
+          carrier_active = false;
+        }
+        else if (carrier_active)
+        {
+          raspdif_transition_live_buffers(ctl, dev, subdev, NULL, &block, carrier_depth, false);
+        }
+        LOGD(TAG, "Stream stopped/changed during carrier lock.");
+        continue;
       }
     }
-    if (!g_running || preroll_aborted)
+    else
     {
-      raspdif_stream_stop();
-      continue;
+      LOGI(TAG, "Stream active: %u Hz, %s, %u ch -> S/PDIF %u-bit (already locked, instant start).",
+           st.rate, snd_pcm_format_name(st.format), st.channels,
+           (target_depth == spdif_sample_depth_24) ? 24U : 16U);
     }
-    raspdif_fill_silent_slot(d0, &block, init_depth, false);
 
-    // 5) Open ALSA capture now (fresh stream, zero stale queued audio)
+    // 2) Open ALSA capture (fresh stream, zero stale queued audio)
     snd_pcm_t* pcm = NULL;
     snd_pcm_format_t cap_fmt = SND_PCM_FORMAT_S16_LE;
     unsigned int cap_ch = 2;
     size_t sample_bytes = 2;
-    spdif_sample_depth_t depth = init_depth;
+    spdif_sample_depth_t depth = target_depth;
 
     if (aloop_open_capture(pcm_name, &st, &pcm, &cap_fmt, &cap_ch, &sample_bytes, &depth) < 0)
     {
-      raspdif_stream_stop();
       microsleep(50000);
       continue;
     }
@@ -947,73 +1060,17 @@ static int run_alsa_loop(const char* alsa_spec)
       LOGF(TAG, "Out of memory allocating ALSA capture buffer.");
     }
 
-    // 6) Read first full buffer while DMA continues playing silence, then write into safe upcoming slot
+    // 3) Read first buffer while DMA plays digital zero, then encode into safe upcoming slot
     uint32_t fade_total = (st.rate * ALOOP_FADE_IN_MS) / 1000U;
     uint32_t fade_pos = 0;
 
     int rc = aloop_read_raw_buffer(pcm, ctl, dev, subdev, &st, cap_ch, sample_bytes, raw_buf);
-    if (rc != 1)
+    if (rc == 1)
     {
-      snd_pcm_close(pcm);
-      free(raw_buf);
-      raspdif_stream_stop();
-      LOGI(TAG, "Stream stopped -> S/PDIF output off.");
-      continue;
-    }
-
-    // Pick buffer 2 slots ahead of DMA (DMA won't touch it for >1 full buffer; encode takes ~0.3 ms)
-    uint8_t dma_idx = raspdif_get_dma_buffer_index();
-    uint8_t buffer_index = (uint8_t)((dma_idx + 2) % RASPDIF_BUFFER_COUNT);
-    // Keep exact IEC 60958 192-frame block phase continuity across the silent->audio transition
-    raspdif.frame_index = (uint8_t)((buffer_index * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
-    raspdif.buffer_pos = 0;
-
-    aloop_encode_raw_buffer(
-        raw_buf, cap_fmt, cap_ch, sample_bytes, depth,
-        &raspdif.control.virtual->buffers[buffer_index], &block,
-        &fade_pos, fade_total);
-
-    buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
-
-    // 7) Steady-state bit-perfect streaming loop
-    while (g_running)
-    {
-      bool changed = false;
-      while (g_running && bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
-      {
-        struct pollfd pfds[8];
-        int nfds = snd_ctl_poll_descriptors_count(ctl);
-        if (nfds > 0 && nfds <= 8)
-        {
-          snd_ctl_poll_descriptors(ctl, pfds, (unsigned int)nfds);
-          int pr = poll(pfds, (nfds_t)nfds, 5);
-          if (pr > 0)
-          {
-            unsigned short revents = 0;
-            if (snd_ctl_poll_descriptors_revents(ctl, pfds, (unsigned int)nfds, &revents) == 0 && (revents & POLLIN))
-            {
-              aloop_drain_ctl_events(ctl);
-              aloop_state_t cur;
-              if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(&st, &cur))
-              {
-                changed = true;
-                break;
-              }
-            }
-          }
-        }
-        else
-        {
-          microsleep(5000);
-        }
-      }
-
-      if (!g_running || changed)
-        break;
-
-      rc = aloop_read_raw_buffer(pcm, ctl, dev, subdev, &st, cap_ch, sample_bytes, raw_buf);
-      if (rc != 1)
-        break;
+      uint8_t dma_idx = raspdif_get_dma_buffer_index();
+      uint8_t buffer_index = (uint8_t)((dma_idx + 2) % RASPDIF_BUFFER_COUNT);
+      raspdif.frame_index = (uint8_t)((buffer_index * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
+      raspdif.buffer_pos = 0;
 
       aloop_encode_raw_buffer(
           raw_buf, cap_fmt, cap_ch, sample_bytes, depth,
@@ -1021,13 +1078,72 @@ static int run_alsa_loop(const char* alsa_spec)
           &fade_pos, fade_total);
 
       buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
+
+      // 4) Steady-state bit-perfect streaming loop
+      while (g_running)
+      {
+        bool changed = false;
+        while (g_running && bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
+        {
+          struct pollfd pfds[8];
+          int nfds = snd_ctl_poll_descriptors_count(ctl);
+          if (nfds > 0 && nfds <= 8)
+          {
+            snd_ctl_poll_descriptors(ctl, pfds, (unsigned int)nfds);
+            int pr = poll(pfds, (nfds_t)nfds, 5);
+            if (pr > 0)
+            {
+              unsigned short revents = 0;
+              if (snd_ctl_poll_descriptors_revents(ctl, pfds, (unsigned int)nfds, &revents) == 0 && (revents & POLLIN))
+              {
+                aloop_drain_ctl_events(ctl);
+                aloop_state_t cur;
+                if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(&st, &cur))
+                {
+                  changed = true;
+                  break;
+                }
+              }
+            }
+          }
+          else
+          {
+            microsleep(5000);
+          }
+        }
+
+        if (!g_running || changed)
+          break;
+
+        rc = aloop_read_raw_buffer(pcm, ctl, dev, subdev, &st, cap_ch, sample_bytes, raw_buf);
+        if (rc != 1)
+          break;
+
+        aloop_encode_raw_buffer(
+            raw_buf, cap_fmt, cap_ch, sample_bytes, depth,
+            &raspdif.control.virtual->buffers[buffer_index], &block,
+            &fade_pos, fade_total);
+
+        buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
+      }
     }
 
     // Release hw:Loopback,1,0 FIRST so playback side is immediately unlocked for next rate
     snd_pcm_close(pcm);
     free(raw_buf);
-    raspdif_stream_stop();
-    LOGI(TAG, "Stream stopped -> S/PDIF output off.");
+
+    if (disable_on_idle || !g_running)
+    {
+      raspdif_stream_stop();
+      carrier_active = false;
+      LOGI(TAG, "Stream stopped -> S/PDIF output off.");
+    }
+    else
+    {
+      // Keep S/PDIF carrier locked with pure digital zero (DVD-player behavior)
+      raspdif_transition_live_buffers(ctl, dev, subdev, NULL, &block, carrier_depth, false);
+      LOGI(TAG, "Stream stopped -> S/PDIF locked on digital zero (%u Hz).", carrier_rate);
+    }
   }
 
   aloop_ctl_write_bool(ctl, dev, subdev, "PCM Notify", false);
@@ -1107,7 +1223,10 @@ int main(int argc, char* argv[])
 
   if (arguments.alsa_device != NULL)
   {
-    int ret = run_alsa_loop(arguments.alsa_device);
+    unsigned int idle_rate = arguments.rate_specified ? (unsigned int)(arguments.sample_rate + 0.5) : ALOOP_DEFAULT_IDLE_RATE;
+    if (idle_rate < 22050 || idle_rate > 192000)
+      idle_rate = ALOOP_DEFAULT_IDLE_RATE;
+    int ret = run_alsa_loop(arguments.alsa_device, arguments.pcm_disable, idle_rate);
     raspdif_shutdown();
     return ret;
   }
