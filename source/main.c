@@ -1,4 +1,6 @@
+#include <alsa/asoundlib.h>
 #include <argp.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
@@ -6,6 +8,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "bcm283x.h"
 #include "git_version.h"
@@ -19,8 +23,12 @@
 
 static struct
 {
+  bool hw_initialized;
+  bool stream_running;
   memory_physical_t memory;
   dma_channel_t dma_channel;
+  uint8_t frame_index;
+  uint32_t buffer_pos;
   struct
   {
     raspdif_control_t* bus;
@@ -28,9 +36,12 @@ static struct
   } control;
 } raspdif;
 
+static volatile sig_atomic_t g_running = 1;
+
 typedef struct raspdif_arguments_t
 {
   const char* file;
+  const char* alsa_device;
   bool verbose;
   bool keep_alive;
   bool pcm_disable;
@@ -39,33 +50,29 @@ typedef struct raspdif_arguments_t
   raspdif_format_t format;
 } raspdif_arguments_t;
 
-const char* argp_program_version = "raspdif " GIT_VERSION;
+const char* argp_program_version = "raspdif " GIT_VERSION " (ALSA auto-rate)";
 const char* argp_program_bug_address = "https://github.com/mill1000/raspdif/issues";
+
 static struct argp_option options[] = {
+  {"alsa", 'a', "DEVICE", 0, "Read directly from ALSA snd-aloop capture device (e.g. hw:Loopback,1,0) with automatic sample rate switching."},
   {"input", 'i', "INPUT_FILE", 0, "Read data from file instead of stdin."},
-  {"rate", 'r', "RATE", 0, "Set audio sample rate. Default: 44.1 kHz"},
-  {"format", 'f', "FORMAT", 0, "Set audio sample format to s16le or s24le. Default: s16le"},
-  {"no-keep-alive", 'k', 0, 0, "Don't send silent noise during underrun."},
-  {"disable-pcm-on-idle", 'd', 0, 0, "Disable PCM during underrun."},
+  {"rate", 'r', "RATE", 0, "Set audio sample rate (file/stdin mode). Default: 44.1 kHz"},
+  {"format", 'f', "FORMAT", 0, "Set audio sample format to s16le or s24le (file/stdin mode). Default: s16le"},
+  {"no-keep-alive", 'k', 0, 0, "Don't send silent noise during underrun (file/stdin mode)."},
+  {"disable-pcm-on-idle", 'd', 0, 0, "Disable PCM during underrun (file/stdin mode)."},
   {"dma-channel", 'c', "CHANNEL", 0, "DMA channel to use. Default: 10 on Pi 4, 13 otherwise"},
   {"verbose", 'v', 0, 0, "Enable debug messages."},
   {0},
 };
 
-/**
-  @brief  Argument parser for argp
-
-  @param  key Short argument k
-  @param  arg String argument to k
-  @param  state argp state variable
-  @retval error_t
-*/
 static error_t parse_opt(int key, char* arg, struct argp_state* state)
 {
   raspdif_arguments_t* arguments = state->input;
-
   switch (key)
   {
+    case 'a':
+      arguments->alsa_device = arg;
+      break;
     case 'f':
       if (strcmp("s16le", arg) == 0)
         arguments->format = raspdif_format_s16le;
@@ -77,27 +84,21 @@ static error_t parse_opt(int key, char* arg, struct argp_state* state)
         return EINVAL;
       }
       break;
-
     case 'i':
       arguments->file = arg;
       break;
-
     case 'r':
       arguments->sample_rate = strtod(arg, NULL);
       break;
-
     case 'v':
       arguments->verbose = true;
       break;
-
     case 'k':
       arguments->keep_alive = false;
       break;
-
     case 'd':
       arguments->pcm_disable = true;
       break;
-
     case 'c':
     {
       char* end = NULL;
@@ -110,186 +111,86 @@ static error_t parse_opt(int key, char* arg, struct argp_state* state)
       arguments->dma_channel = (int)channel;
       break;
     }
-
     default:
       return ARGP_ERR_UNKNOWN;
   }
-
   return 0;
 }
 
-/**
-  @brief  Shutdown the peripherals and free any allocated memory
-
-  @param  none
-  @retval none
-*/
-void raspdif_shutdown()
+static void raspdif_stream_stop(void)
 {
-  // Disable PCM and DMA
+  if (raspdif.stream_running)
+    bcm283x_pcm_enable(false, false);
+  bcm283x_dma_enable(raspdif.dma_channel, false);
+  bcm283x_dma_reset(raspdif.dma_channel);
   bcm283x_pcm_reset();
   bcm283x_clock_enable(clock_peripheral_pcm, false);
-  bcm283x_dma_enable(raspdif.dma_channel, false);
-
-  // Free allocated memory
-  memory_release_physical(&raspdif.memory);
+  bcm283x_clock_wait_busy(clock_peripheral_pcm);
+  raspdif.stream_running = false;
 }
 
-/**
-  @brief  Generate the DMA controls blocks for the code buffers
+void raspdif_shutdown(void)
+{
+  if (!raspdif.hw_initialized)
+    return;
+  raspdif_stream_stop();
+  memory_release_physical(&raspdif.memory);
+  raspdif.hw_initialized = false;
+}
 
-  @param  b_control raspdif_control_t structure in bus domain
-  @param  v_control raspdif_control_t structure in virtual domain
-  @retval none
-*/
 static void raspdif_generate_dma_control_blocks(raspdif_control_t* b_control, raspdif_control_t* v_control)
 {
-  // Construct references to PCM peripheral at its bus addresses
   bcm283x_pcm_t* b_pcm = (bcm283x_pcm_t*)(BCM283X_BUS_PERIPHERAL_BASE + PCM_BASE_OFFSET);
-
-  // Zero-init all control blocks
   memset((void*)v_control->control_blocks, 0, RASPDIF_BUFFER_COUNT * sizeof(dma_control_block_t));
 
   for (size_t i = 0; i < RASPDIF_BUFFER_COUNT; i++)
   {
-    // Configure DMA control block for this buffer
     dma_control_block_t* control = &v_control->control_blocks[i];
-
     control->transfer_information.NO_WIDE_BURSTS = 1;
     control->transfer_information.PERMAP = DMA_DREQ_PCM_TX;
     control->transfer_information.DEST_DREQ = 1;
     control->transfer_information.WAIT_RESP = 1;
     control->transfer_information.SRC_INC = 1;
-
     control->source_address = PTR32_CAST(&b_control->buffers[i]);
     control->destination_address = PTR32_CAST(&b_pcm->FIFO_A);
     control->transfer_length.XLENGTH = sizeof(raspdif_buffer_t);
-
-    // Point to next block, or first if at end
     control->next_control_block = PTR32_CAST(&b_control->control_blocks[(i + 1) % RASPDIF_BUFFER_COUNT]);
   }
 
-  // Check that blocks loop
   assert(v_control->control_blocks[RASPDIF_BUFFER_COUNT - 1].next_control_block == PTR32_CAST(&b_control->control_blocks[0]));
 }
 
-/**
-  @brief  Initialize hardware for SPDIF generation. Include DMA, Clock, PCM and GPIO config
-
-  @param  dma_channel DMA channel to use for transferring buffers to PCM
-  @param  sample_rate_hz Audio sample rate in Hertz for clock configuration
-  @retval none
-*/
-static void raspdif_init(dma_channel_t dma_channel, double sample_rate_hz)
+static void raspdif_hw_init(dma_channel_t dma_channel)
 {
-  // Initialize BCM peripheral drivers
   bcm283x_init();
-
-  // Save DMA channel
   raspdif.dma_channel = dma_channel;
-  LOGD(TAG, "Initializing with DMA channel %d.", dma_channel);
+  LOGD(TAG, "Initializing hardware with DMA channel %d.", dma_channel);
 
-  // The kernel's DMA engine hands out channels from the same pool
-  // (brcm,dma-channel-mask). Never take over a channel that is running.
   if (bcm283x_dma_active(dma_channel))
     LOGF(TAG, "DMA channel %d is active, probably in use by the kernel. Choose another with --dma-channel.", dma_channel);
 
-  // Allocate buffers and control blocks in physical memory
   memory_physical_t memory = memory_allocate_physical(sizeof(raspdif_control_t));
   if (memory.address == PTR32_NULL)
     LOGF(TAG, "Failed to allocate physical memory.");
 
-  // Save reference to physical memory handle
   raspdif.memory = memory;
 
-  // Map the physical memory into our address space
   uint8_t* bus_base = (uint8_t*)(uintptr_t)memory.address;
   uint8_t* physical_base = bus_base - bcm283x_get_sdram_address();
   uint8_t* virtual_base = (uint8_t*)memory_map_physical((off_t)physical_base, sizeof(raspdif_control_t));
   if (virtual_base == NULL)
   {
-    // Free physical memory
     memory_release_physical(&memory);
-
     LOGF(TAG, "Failed to map physical memory.");
   }
 
-  // Control blocks reference PCM and each other via bus addresses
-  // Application accesses blocks via virtual addresses.
-  // Shortcuts to control structures in both domains
   raspdif_control_t* b_control = (raspdif_control_t*)bus_base;
   raspdif_control_t* v_control = (raspdif_control_t*)virtual_base;
-
-  // Generate DMA control blocks for each SPDIF buffer
   raspdif_generate_dma_control_blocks(b_control, v_control);
 
-  // Save references to control structures in both domains
   raspdif.control.bus = b_control;
   raspdif.control.virtual = v_control;
-
-  // Configure DMA channel to load PCM from the buffers
-  bcm283x_dma_reset(raspdif.dma_channel);
-  bcm283x_dma_set_control_block(raspdif.dma_channel, b_control->control_blocks);
-
-  // Calculate required PCM clock rate for sample rate
-  // 44.1 kHz * 64 bits * 2x (Manchester) -> 5.6448 MHz
-  // 500 MHz / 5.6448 = 88.57709750566893
-  double spdif_clock = sample_rate_hz * 64.0 * 2.0;
-  LOGD(TAG, "Calculated SPDIF clock of %g Hz for sample rate of %g Hz.", spdif_clock, sample_rate_hz);
-
-  double pll_freq_hz = bcm283x_is_model_pi4() ? 750e6 : 500e6;
-  double divisor = (pll_freq_hz / spdif_clock);
-
-  double divi = 0;
-  double divf = round(4096 * modf(divisor, &divi));
-  LOGD(TAG, "Calculated DIVI: %d, DIVF: %d.", (uint16_t)divi, (uint16_t)divf);
-
-  clock_configuration_t clock_config;
-  clock_config.source = clock_source_plld;       // 500 MHz
-  clock_config.mash = clock_mash_filter_1_stage; // MASH filters required for non-integer division
-  clock_config.invert = false;
-  clock_config.divi = divi;
-  clock_config.divf = divf;
-
-  bcm283x_clock_configure(clock_peripheral_pcm, &clock_config);
-  bcm283x_clock_enable(clock_peripheral_pcm, true);
-
-  // Reset PCM peripheral
-  bcm283x_pcm_reset();
-
-  // Configure PCM frame, clock and sync modes
-  pcm_configuration_t pcm_config;
-  memset(&pcm_config, 0, sizeof(pcm_configuration_t));
-
-  pcm_config.frame_sync.length = 1; // FS is unused in SPDIF but useful for debugging
-  pcm_config.frame_sync.invert = false;
-  pcm_config.frame_sync.mode = pcm_frame_sync_master;
-
-  pcm_config.clock.invert = false;
-  pcm_config.clock.mode = pcm_clock_master;
-
-  pcm_config.frame.tx_mode = pcm_frame_unpacked;
-  pcm_config.frame.rx_mode = pcm_frame_unpacked;
-
-  pcm_config.frame.length = 32; // PCM peripheral will transmit 32 bit chunks
-  bcm283x_pcm_configure(&pcm_config);
-
-  // Enable PCM DMA request and FIFO thresholds
-  pcm_dma_config_t dma_config;
-  memset(&dma_config, 0, sizeof(pcm_dma_config_t));
-
-  dma_config.tx_threshold = 32;
-  dma_config.tx_panic = 16;
-  bcm283x_pcm_configure_dma(true, &dma_config);
-
-  // Configure the transmit channel 1 for 32 bits
-  pcm_channel_config_t tx_config;
-  tx_config.width = 32;
-  tx_config.position = 0;
-  bcm283x_pcm_configure_transmit_channels(&tx_config, NULL);
-
-  // Clear FIFOs just in case
-  bcm283x_pcm_clear_fifos();
+  raspdif.hw_initialized = true;
 
   // Configure GPIO 21 as PCM DOUT via AF0
   gpio_configuration_t gpio_config;
@@ -297,180 +198,752 @@ static void raspdif_init(dma_channel_t dma_channel, double sample_rate_hz)
   gpio_config.function = gpio_function_af0;
   gpio_config.pull = gpio_pull_no_change;
   bcm283x_gpio_configure_mask(1 << 21, &gpio_config);
+
+  // Keep PCM/DMA/Clock stopped until stream starts
+  raspdif_stream_stop();
 }
 
-/**
-  @brief  Encode and store the audio samples into the target buffer
-
-  @param  buffer Buffer to store encoded samples to
-  @param  block SPDIF block so proper frames can be encoded
-  @param  format Format of samples
-  @param  sample_a Audio sample for first channel
-  @param  sample_b Audio sample for second channel
-  @retval bool - Provided buffer is now full
-*/
-static bool raspdif_buffer_samples(raspdif_buffer_t* buffer, spdif_block_t* block, raspdif_format_t format, int32_t sample_a, int32_t sample_b)
+static bool raspdif_stream_configure(double sample_rate_hz)
 {
-  static uint8_t frame_index = 0;   // Position within SPDIF block
-  static uint32_t sample_count = 0; // Number of samples received. At 44.1 kHz will overflow at 13 hours
-
-  spdif_sample_depth_t bit_depth = (format == raspdif_format_s24le) ? spdif_sample_depth_24 : spdif_sample_depth_16;
-
-  spdif_frame_t* frame = &block->frames[frame_index];
-
-  uint64_t code_a = spdif_build_subframe(&frame->a, frame_index == 0 ? spdif_preamble_b : spdif_preamble_m, bit_depth, sample_a);
-  buffer->sample[sample_count % RASPDIF_BUFFER_SIZE].a.msb = code_a >> 32;
-  buffer->sample[sample_count % RASPDIF_BUFFER_SIZE].a.lsb = code_a;
-
-  uint64_t code_b = spdif_build_subframe(&frame->b, spdif_preamble_w, bit_depth, sample_b);
-  buffer->sample[sample_count % RASPDIF_BUFFER_SIZE].b.msb = code_b >> 32;
-  buffer->sample[sample_count % RASPDIF_BUFFER_SIZE].b.lsb = code_b;
-
-  frame_index = (frame_index + 1) % SPDIF_FRAME_COUNT;
-  sample_count++;
-
-  return sample_count % RASPDIF_BUFFER_SIZE == 0;
-}
-
-/**
-  @brief  Parse and sign extend the sample of the specified format
-
-  @param  format Sample format to parse
-  @param  buffer Buffer containing raw sample bytes
-  @retval int32_t - Sign extended sample
-*/
-static int32_t raspdif_parse_sample(raspdif_format_t format, uint8_t* buffer)
-{
-  if (format == raspdif_format_s16le)
-    return (int16_t)(buffer[1] << 8 | buffer[0]);
-
-  // Sign-extend buffer to int32_t
-  struct
+  double spdif_clock = sample_rate_hz * 64.0 * 2.0;
+  double pll_freq_hz = bcm283x_is_model_pi4() ? 750e6 : 500e6;
+  double divisor = pll_freq_hz / spdif_clock;
+  double divi_d = 0.0;
+  double divf_d = round(4096.0 * modf(divisor, &divi_d));
+  if (divf_d >= 4096.0)
   {
-    signed int x : 24;
-  } s;
-  return s.x = buffer[2] << 16 | buffer[1] << 8 | buffer[0];
-}
-
-/**
-  @brief  Fill all buffers with white noise or zeros
-
-  @param  buffer_index Current buffer index to start filling from
-  @param  block SPDIF block so proper frames can be encoded
-  @param  format Format of samples
-  @param  sample_rate Sample rate to estimate latency when delaying on DMA
-  @param  keep_alive Transmit quiet white noise to keep equipment alive
-  @retval none
-*/
-static void raspdif_fill_buffers(uint8_t buffer_index, spdif_block_t* block, raspdif_format_t format, double sample_rate, bool keep_alive)
-{
-  // Seed random generator if using keep-alive
-  if (keep_alive)
-    srand(time(NULL));
-
-// Macro to generate samples for fill
-#define FILL_SAMPLE (keep_alive ? ((rand() % 10) - 5) : 0)
-
-  // Zero fill remainder of current buffer
-  raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
-  while (!raspdif_buffer_samples(buffer, block, format, FILL_SAMPLE, FILL_SAMPLE))
+    divi_d += 1.0;
+    divf_d = 0.0;
+  }
+  if (divi_d < 1.0 || divi_d >= 4096.0)
   {
+    LOGW(TAG, "Sample rate %g Hz out of PCM clock divisor range (DIVI=%g).", sample_rate_hz, divi_d);
+    return false;
   }
 
-  buffer_index = (buffer_index + 1) % RASPDIF_BUFFER_COUNT;
+  raspdif_stream_stop();
 
-  // Fill all the buffers, while waiting on DMA if necessary
+  raspdif.frame_index = 0;
+  raspdif.buffer_pos = 0;
+
+  bcm283x_dma_reset(raspdif.dma_channel);
+  bcm283x_dma_set_control_block(raspdif.dma_channel, raspdif.control.bus->control_blocks);
+
+  LOGD(TAG, "Calculated SPDIF clock %g Hz for %g Hz (DIVI=%u, DIVF=%u).",
+       spdif_clock, sample_rate_hz, (unsigned int)divi_d, (unsigned int)divf_d);
+
+  clock_configuration_t clock_config;
+  clock_config.source = clock_source_plld;
+  clock_config.mash = clock_mash_filter_1_stage;
+  clock_config.invert = false;
+  clock_config.divi = (uint16_t)divi_d;
+  clock_config.divf = (uint16_t)divf_d;
+  bcm283x_clock_configure(clock_peripheral_pcm, &clock_config);
+  bcm283x_clock_enable(clock_peripheral_pcm, true);
+
+  bcm283x_pcm_reset();
+
+  pcm_configuration_t pcm_config;
+  memset(&pcm_config, 0, sizeof(pcm_configuration_t));
+  pcm_config.frame_sync.length = 1;
+  pcm_config.frame_sync.invert = false;
+  pcm_config.frame_sync.mode = pcm_frame_sync_master;
+  pcm_config.clock.invert = false;
+  pcm_config.clock.mode = pcm_clock_master;
+  pcm_config.frame.tx_mode = pcm_frame_unpacked;
+  pcm_config.frame.rx_mode = pcm_frame_unpacked;
+  pcm_config.frame.length = 32;
+  bcm283x_pcm_configure(&pcm_config);
+
+  pcm_dma_config_t dma_config;
+  memset(&dma_config, 0, sizeof(pcm_dma_config_t));
+  dma_config.tx_threshold = 32;
+  dma_config.tx_panic = 16;
+  bcm283x_pcm_configure_dma(true, &dma_config);
+
+  pcm_channel_config_t tx_config;
+  tx_config.width = 32;
+  tx_config.position = 0;
+  bcm283x_pcm_configure_transmit_channels(&tx_config, NULL);
+
+  bcm283x_pcm_clear_fifos();
+  return true;
+}
+
+static bool raspdif_buffer_samples(raspdif_buffer_t* buffer, spdif_block_t* block, spdif_sample_depth_t bit_depth, int32_t sample_a, int32_t sample_b)
+{
+  spdif_frame_t* frame = &block->frames[raspdif.frame_index];
+  uint32_t idx = raspdif.buffer_pos;
+
+  uint64_t code_a = spdif_build_subframe(&frame->a, raspdif.frame_index == 0 ? spdif_preamble_b : spdif_preamble_m, bit_depth, sample_a);
+  buffer->sample[idx].a.msb = (uint32_t)(code_a >> 32);
+  buffer->sample[idx].a.lsb = (uint32_t)code_a;
+
+  uint64_t code_b = spdif_build_subframe(&frame->b, spdif_preamble_w, bit_depth, sample_b);
+  buffer->sample[idx].b.msb = (uint32_t)(code_b >> 32);
+  buffer->sample[idx].b.lsb = (uint32_t)code_b;
+
+  raspdif.frame_index = (uint8_t)((raspdif.frame_index + 1) % SPDIF_FRAME_COUNT);
+  raspdif.buffer_pos = (idx + 1) % RASPDIF_BUFFER_SIZE;
+  return raspdif.buffer_pos == 0;
+}
+
+static int32_t raspdif_parse_sample(raspdif_format_t format, const uint8_t* buffer)
+{
+  if (format == raspdif_format_s16le)
+    return (int16_t)((uint16_t)buffer[0] | ((uint16_t)buffer[1] << 8));
+
+  int32_t v = (int32_t)((uint32_t)buffer[0] | ((uint32_t)buffer[1] << 8) | ((uint32_t)buffer[2] << 16));
+  if (v & 0x800000)
+    v |= ~0xFFFFFF;
+  return v;
+}
+
+static void raspdif_fill_buffers(uint8_t buffer_index, spdif_block_t* block, spdif_sample_depth_t depth, double sample_rate, bool keep_alive)
+{
+  if (keep_alive)
+    srand((unsigned int)time(NULL));
+
+#define FILL_SAMPLE (keep_alive ? ((rand() % 10) - 5) : 0)
+
+  raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
+  while (!raspdif_buffer_samples(buffer, block, depth, FILL_SAMPLE, FILL_SAMPLE))
+  {
+  }
+  buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
+
   uint8_t fill_count = 0;
-  while (fill_count < RASPDIF_BUFFER_COUNT)
+  while (fill_count < RASPDIF_BUFFER_COUNT && g_running)
   {
     if (bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
     {
-      // If DMA is using current buffer, delay by approx 1 buffer's duration
       microsleep(1e6 * (RASPDIF_BUFFER_SIZE / sample_rate));
       continue;
     }
 
-    raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
-    while (!raspdif_buffer_samples(buffer, block, format, FILL_SAMPLE, FILL_SAMPLE))
+    buffer = &raspdif.control.virtual->buffers[buffer_index];
+    while (!raspdif_buffer_samples(buffer, block, depth, FILL_SAMPLE, FILL_SAMPLE))
     {
     }
-
-    buffer_index = (buffer_index + 1) % RASPDIF_BUFFER_COUNT;
-
+    buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
     fill_count++;
+  }
+#undef FILL_SAMPLE
+}
+
+/* ==================== ALSA snd-aloop Auto-Rate Engine ==================== */
+
+typedef struct aloop_state_t
+{
+  bool active;
+  unsigned int rate;
+  snd_pcm_format_t format;
+  unsigned int channels;
+} aloop_state_t;
+
+static void aloop_parse_device(const char* spec, char* ctl_name, size_t ctl_sz,
+                               char* pcm_name, size_t pcm_sz,
+                               unsigned int* device, unsigned int* subdevice)
+{
+  char card[64] = "Loopback";
+  *device = 1;
+  *subdevice = 0;
+
+  const char* p = spec;
+  if (strncmp(p, "plughw:", 7) == 0)
+    p += 7;
+  else if (strncmp(p, "hw:", 3) == 0)
+    p += 3;
+
+  const char* comma1 = strchr(p, ',');
+  if (comma1 == NULL)
+  {
+    snprintf(card, sizeof(card), "%s", p);
+  }
+  else
+  {
+    size_t len = (size_t)(comma1 - p);
+    if (len >= sizeof(card))
+      len = sizeof(card) - 1;
+    memcpy(card, p, len);
+    card[len] = '\0';
+
+    char* end = NULL;
+    long d = strtol(comma1 + 1, &end, 10);
+    if (end != comma1 + 1 && d >= 0)
+      *device = (unsigned int)d;
+    if (end && *end == ',')
+    {
+      char* end2 = NULL;
+      long s = strtol(end + 1, &end2, 10);
+      if (end2 != end + 1 && s >= 0)
+        *subdevice = (unsigned int)s;
+    }
+  }
+
+  snprintf(ctl_name, ctl_sz, "hw:%s", card);
+  snprintf(pcm_name, pcm_sz, "hw:%s,%u,%u", card, *device, *subdevice);
+}
+
+static int aloop_ctl_read_bool(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev, const char* name, bool* out)
+{
+  snd_ctl_elem_id_t* id;
+  snd_ctl_elem_value_t* val;
+  snd_ctl_elem_id_alloca(&id);
+  snd_ctl_elem_value_alloca(&val);
+  snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_PCM);
+  snd_ctl_elem_id_set_device(id, dev);
+  snd_ctl_elem_id_set_subdevice(id, subdev);
+  snd_ctl_elem_id_set_name(id, name);
+  snd_ctl_elem_value_set_id(val, id);
+  int err = snd_ctl_elem_read(ctl, val);
+  if (err < 0)
+    return err;
+  *out = snd_ctl_elem_value_get_boolean(val, 0) != 0;
+  return 0;
+}
+
+static int aloop_ctl_read_int(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev, const char* name, long* out)
+{
+  snd_ctl_elem_id_t* id;
+  snd_ctl_elem_value_t* val;
+  snd_ctl_elem_id_alloca(&id);
+  snd_ctl_elem_value_alloca(&val);
+  snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_PCM);
+  snd_ctl_elem_id_set_device(id, dev);
+  snd_ctl_elem_id_set_subdevice(id, subdev);
+  snd_ctl_elem_id_set_name(id, name);
+  snd_ctl_elem_value_set_id(val, id);
+  int err = snd_ctl_elem_read(ctl, val);
+  if (err < 0)
+    return err;
+  *out = snd_ctl_elem_value_get_integer(val, 0);
+  return 0;
+}
+
+static int aloop_ctl_write_bool(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev, const char* name, bool v)
+{
+  snd_ctl_elem_id_t* id;
+  snd_ctl_elem_value_t* val;
+  snd_ctl_elem_id_alloca(&id);
+  snd_ctl_elem_value_alloca(&val);
+  snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_PCM);
+  snd_ctl_elem_id_set_device(id, dev);
+  snd_ctl_elem_id_set_subdevice(id, subdev);
+  snd_ctl_elem_id_set_name(id, name);
+  snd_ctl_elem_value_set_id(val, id);
+  snd_ctl_elem_value_set_boolean(val, 0, v ? 1 : 0);
+  return snd_ctl_elem_write(ctl, val);
+}
+
+static int aloop_read_state(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev, aloop_state_t* st)
+{
+  bool active = false;
+  long rate = 0;
+  long fmt = 0;
+  long ch = 0;
+
+  int err = aloop_ctl_read_bool(ctl, dev, subdev, "PCM Slave Active", &active);
+  if (err < 0)
+    return err;
+  err = aloop_ctl_read_int(ctl, dev, subdev, "PCM Slave Rate", &rate);
+  if (err < 0)
+    return err;
+  err = aloop_ctl_read_int(ctl, dev, subdev, "PCM Slave Format", &fmt);
+  if (err < 0)
+    return err;
+  err = aloop_ctl_read_int(ctl, dev, subdev, "PCM Slave Channels", &ch);
+  if (err < 0)
+    return err;
+
+  st->active = active;
+  st->rate = (rate > 0) ? (unsigned int)rate : 0;
+  st->format = (snd_pcm_format_t)fmt;
+  st->channels = (ch > 0) ? (unsigned int)ch : 0;
+  return 0;
+}
+
+static bool aloop_drain_ctl_events(snd_ctl_t* ctl)
+{
+  bool got = false;
+  snd_ctl_event_t* ev;
+  snd_ctl_event_alloca(&ev);
+  while (snd_ctl_read(ctl, ev) > 0)
+    got = true;
+  return got;
+}
+
+static bool aloop_format_supported_native(snd_pcm_format_t fmt, size_t* sample_bytes, spdif_sample_depth_t* depth)
+{
+  switch (fmt)
+  {
+    case SND_PCM_FORMAT_S16_LE:
+      *sample_bytes = 2;
+      *depth = spdif_sample_depth_16;
+      return true;
+    case SND_PCM_FORMAT_S24_3LE:
+      *sample_bytes = 3;
+      *depth = spdif_sample_depth_24;
+      return true;
+    case SND_PCM_FORMAT_S24_LE:
+    case SND_PCM_FORMAT_S32_LE:
+    case SND_PCM_FORMAT_FLOAT_LE:
+      *sample_bytes = 4;
+      *depth = spdif_sample_depth_24;
+      return true;
+    default:
+      return false;
   }
 }
 
-/**
-  @brief  Callback function for POSIX signals
-
-  @param  signal Received POSIX signal
-  @retval none
-*/
-static void signal_handler(int32_t signal)
+static int32_t aloop_parse_sample(snd_pcm_format_t fmt, const uint8_t* p)
 {
-  LOGW(TAG, "Received signal %s (%d).", strsignal(signal), signal);
+  switch (fmt)
+  {
+    case SND_PCM_FORMAT_S16_LE:
+      return (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 
+    case SND_PCM_FORMAT_S24_3LE:
+    case SND_PCM_FORMAT_S24_LE:
+    {
+      int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+      if (v & 0x800000)
+        v |= ~0xFFFFFF;
+      return v;
+    }
+
+    case SND_PCM_FORMAT_S32_LE:
+    {
+      int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+      return v >> 8;
+    }
+
+    case SND_PCM_FORMAT_FLOAT_LE:
+    {
+      float f = 0.0f;
+      memcpy(&f, p, sizeof(float));
+      if (f > 1.0f)
+        f = 1.0f;
+      else if (f < -1.0f)
+        f = -1.0f;
+      return (int32_t)lrintf(f * 8388607.0f);
+    }
+
+    default:
+      return 0;
+  }
+}
+
+static bool aloop_state_changed(const aloop_state_t* a, const aloop_state_t* b)
+{
+  return !b->active || b->rate != a->rate || b->format != a->format || b->channels != a->channels;
+}
+
+static int aloop_open_capture(const char* pcm_name, const aloop_state_t* st,
+                              snd_pcm_t** out_pcm, snd_pcm_format_t* out_fmt,
+                              unsigned int* out_ch, size_t* out_sample_bytes,
+                              spdif_sample_depth_t* out_depth)
+{
+  char open_name[128];
+  snd_pcm_format_t req_fmt = st->format;
+  unsigned int req_ch = st->channels;
+  size_t sbytes = 2;
+  spdif_sample_depth_t depth = spdif_sample_depth_16;
+
+  if (aloop_format_supported_native(st->format, &sbytes, &depth))
+  {
+    snprintf(open_name, sizeof(open_name), "%s", pcm_name);
+  }
+  else
+  {
+    // Exotic source format -> let ALSA plug convert format to S16_LE at native rate
+    snprintf(open_name, sizeof(open_name), "plug:%s", pcm_name);
+    req_fmt = SND_PCM_FORMAT_S16_LE;
+    req_ch = 2;
+    sbytes = 2;
+    depth = spdif_sample_depth_16;
+  }
+
+  snd_pcm_t* pcm = NULL;
+  int err = snd_pcm_open(&pcm, open_name, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK);
+  if (err < 0)
+  {
+    LOGW(TAG, "snd_pcm_open(%s) failed: %s.", open_name, snd_strerror(err));
+    return err;
+  }
+
+  snd_pcm_hw_params_t* hw;
+  snd_pcm_hw_params_alloca(&hw);
+  if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0 ||
+      (err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
+      (err = snd_pcm_hw_params_set_format(pcm, hw, req_fmt)) < 0 ||
+      (err = snd_pcm_hw_params_set_channels(pcm, hw, req_ch)) < 0)
+  {
+    LOGW(TAG, "ALSA hw_params setup failed (%s, %u Hz, %s, %u ch): %s.",
+         open_name, st->rate, snd_pcm_format_name(req_fmt), req_ch, snd_strerror(err));
+    snd_pcm_close(pcm);
+    return err;
+  }
+
+  unsigned int actual_rate = st->rate;
+  if ((err = snd_pcm_hw_params_set_rate_near(pcm, hw, &actual_rate, 0)) < 0)
+  {
+    LOGW(TAG, "ALSA set_rate(%u) failed: %s.", st->rate, snd_strerror(err));
+    snd_pcm_close(pcm);
+    return err;
+  }
+
+  snd_pcm_uframes_t period = 512;
+  snd_pcm_uframes_t buffer_frames = 8192;
+  snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, 0);
+  snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer_frames);
+
+  if ((err = snd_pcm_hw_params(pcm, hw)) < 0 ||
+      (err = snd_pcm_prepare(pcm)) < 0 ||
+      (err = snd_pcm_start(pcm)) < 0)
+  {
+    LOGW(TAG, "ALSA hw_params/start failed: %s.", snd_strerror(err));
+    snd_pcm_close(pcm);
+    return err;
+  }
+
+  *out_pcm = pcm;
+  *out_fmt = req_fmt;
+  *out_ch = req_ch;
+  *out_sample_bytes = sbytes;
+  *out_depth = depth;
+  return 0;
+}
+
+static int aloop_fill_dma_buffer(
+    snd_pcm_t* pcm,
+    snd_ctl_t* ctl,
+    unsigned int dev,
+    unsigned int subdev,
+    const aloop_state_t* expected,
+    snd_pcm_format_t capture_fmt,
+    unsigned int capture_ch,
+    size_t sample_bytes,
+    spdif_sample_depth_t depth,
+    uint8_t* raw_buf,
+    raspdif_buffer_t* dma_buf,
+    spdif_block_t* block)
+{
+  size_t frame_bytes = sample_bytes * capture_ch;
+  size_t frames_got = 0;
+
+  int pcm_nfds = snd_pcm_poll_descriptors_count(pcm);
+  int ctl_nfds = snd_ctl_poll_descriptors_count(ctl);
+  if (pcm_nfds < 0 || ctl_nfds < 0 || pcm_nfds + ctl_nfds > 16)
+    return -1;
+
+  struct pollfd pfds[16];
+
+  while (g_running && frames_got < RASPDIF_BUFFER_SIZE)
+  {
+    snd_pcm_sframes_t n = snd_pcm_readi(
+        pcm,
+        raw_buf + frames_got * frame_bytes,
+        RASPDIF_BUFFER_SIZE - frames_got);
+
+    if (n > 0)
+    {
+      frames_got += (size_t)n;
+      continue;
+    }
+
+    if (n == -EAGAIN)
+    {
+      snd_pcm_poll_descriptors(pcm, pfds, (unsigned int)pcm_nfds);
+      snd_ctl_poll_descriptors(ctl, pfds + pcm_nfds, (unsigned int)ctl_nfds);
+
+      int pr = poll(pfds, (nfds_t)(pcm_nfds + ctl_nfds), 100);
+      if (pr < 0)
+      {
+        if (errno == EINTR)
+          continue;
+        return -1;
+      }
+
+      bool check_ctl = (pr == 0);
+      if (pr > 0)
+      {
+        unsigned short revents = 0;
+        if (snd_ctl_poll_descriptors_revents(ctl, pfds + pcm_nfds, (unsigned int)ctl_nfds, &revents) == 0 && (revents & POLLIN))
+        {
+          aloop_drain_ctl_events(ctl);
+          check_ctl = true;
+        }
+      }
+
+      if (check_ctl)
+      {
+        aloop_state_t cur;
+        if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
+          return 0;
+      }
+      continue;
+    }
+
+    if (n == -EPIPE || n == -ESTRPIPE)
+    {
+      aloop_drain_ctl_events(ctl);
+      aloop_state_t cur;
+      if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
+        return 0;
+
+      LOGD(TAG, "ALSA capture recover (%s).", snd_strerror((int)n));
+      if (snd_pcm_recover(pcm, (int)n, 1) < 0)
+        return 0;
+      continue;
+    }
+
+    if (n < 0)
+    {
+      LOGW(TAG, "ALSA read error: %s.", snd_strerror((int)n));
+      return 0;
+    }
+  }
+
+  if (!g_running)
+    return -1;
+
+  for (size_t i = 0; i < RASPDIF_BUFFER_SIZE; i++)
+  {
+    const uint8_t* fp = raw_buf + i * frame_bytes;
+    int32_t sample_a = aloop_parse_sample(capture_fmt, fp);
+    int32_t sample_b = (capture_ch >= 2) ? aloop_parse_sample(capture_fmt, fp + sample_bytes) : sample_a;
+    raspdif_buffer_samples(dma_buf, block, depth, sample_a, sample_b);
+  }
+  return 1;
+}
+
+static int run_alsa_loop(const char* alsa_spec)
+{
+  char ctl_name[80];
+  char pcm_name[96];
+  unsigned int dev = 1;
+  unsigned int subdev = 0;
+  aloop_parse_device(alsa_spec, ctl_name, sizeof(ctl_name), pcm_name, sizeof(pcm_name), &dev, &subdev);
+
+  snd_ctl_t* ctl = NULL;
+  int err = snd_ctl_open(&ctl, ctl_name, SND_CTL_NONBLOCK);
+  if (err < 0)
+    LOGF(TAG, "Unable to open ALSA control '%s': %s.", ctl_name, snd_strerror(err));
+
+  if ((err = snd_ctl_subscribe_events(ctl, 1)) < 0)
+    LOGW(TAG, "Unable to subscribe ALSA control events: %s.", snd_strerror(err));
+
+  if ((err = aloop_ctl_write_bool(ctl, dev, subdev, "PCM Notify", true)) < 0)
+    LOGW(TAG, "Unable to enable 'PCM Notify' on %s (dev=%u, subdev=%u): %s.", ctl_name, dev, subdev, snd_strerror(err));
+
+  LOGI(TAG, "ALSA auto-rate mode ready on %s (ctl=%s, dev=%u, subdev=%u). S/PDIF idle.", pcm_name, ctl_name, dev, subdev);
+
+  spdif_block_t block;
+
+  while (g_running)
+  {
+    aloop_drain_ctl_events(ctl);
+
+    aloop_state_t st;
+    if (aloop_read_state(ctl, dev, subdev, &st) < 0)
+    {
+      microsleep(50000);
+      continue;
+    }
+
+    if (!st.active || st.rate < 22050 || st.rate > 192000 || st.channels < 1)
+    {
+      // Wait cleanly for PCM Slave Active = 1
+      struct pollfd pfds[8];
+      int nfds = snd_ctl_poll_descriptors_count(ctl);
+      if (nfds > 0 && nfds <= 8)
+      {
+        snd_ctl_poll_descriptors(ctl, pfds, (unsigned int)nfds);
+        poll(pfds, (nfds_t)nfds, 500);
+      }
+      else
+      {
+        microsleep(50000);
+      }
+      continue;
+    }
+
+    // Active playback detected -> open capture & configure hardware for detected sample rate
+    snd_pcm_t* pcm = NULL;
+    snd_pcm_format_t cap_fmt = SND_PCM_FORMAT_S16_LE;
+    unsigned int cap_ch = 2;
+    size_t sample_bytes = 2;
+    spdif_sample_depth_t depth = spdif_sample_depth_16;
+
+    if (aloop_open_capture(pcm_name, &st, &pcm, &cap_fmt, &cap_ch, &sample_bytes, &depth) < 0)
+    {
+      microsleep(50000);
+      continue;
+    }
+
+    uint8_t* raw_buf = (uint8_t*)malloc(RASPDIF_BUFFER_SIZE * sample_bytes * cap_ch);
+    if (raw_buf == NULL)
+    {
+      snd_pcm_close(pcm);
+      LOGF(TAG, "Out of memory allocating ALSA capture buffer.");
+    }
+
+    memset(&block, 0, sizeof(block));
+    spdif_populate_channel_status(&block, (double)st.rate, depth);
+
+    if (!raspdif_stream_configure((double)st.rate))
+    {
+      free(raw_buf);
+      snd_pcm_close(pcm);
+      microsleep(100000);
+      continue;
+    }
+
+    LOGI(TAG, "Stream active: %u Hz, %s, %u ch -> S/PDIF %u-bit.",
+         st.rate, snd_pcm_format_name(cap_fmt), cap_ch,
+         (depth == spdif_sample_depth_24) ? 24U : 16U);
+
+    // Preload buffers 0 and 1 with real audio
+    int rc = aloop_fill_dma_buffer(pcm, ctl, dev, subdev, &st, cap_fmt, cap_ch, sample_bytes, depth, raw_buf, &raspdif.control.virtual->buffers[0], &block);
+    if (rc == 1)
+      rc = aloop_fill_dma_buffer(pcm, ctl, dev, subdev, &st, cap_fmt, cap_ch, sample_bytes, depth, raw_buf, &raspdif.control.virtual->buffers[1], &block);
+
+    if (rc != 1)
+    {
+      snd_pcm_close(pcm);
+      free(raw_buf);
+      raspdif_stream_stop();
+      LOGD(TAG, "Stream ended during preload.");
+      continue;
+    }
+
+    // Safety-fill buffer 2 with valid S/PDIF silence without disturbing frame_index
+    uint8_t saved_fi = raspdif.frame_index;
+    uint32_t saved_bp = raspdif.buffer_pos;
+    raspdif_buffer_t* b2 = &raspdif.control.virtual->buffers[2];
+    while (!raspdif_buffer_samples(b2, &block, depth, 0, 0))
+    {
+    }
+    raspdif.frame_index = saved_fi;
+    raspdif.buffer_pos = saved_bp;
+
+    // Start DMA + PCM transmission
+    bcm283x_dma_enable(raspdif.dma_channel, true);
+    bcm283x_pcm_enable(true, false);
+    raspdif.stream_running = true;
+
+    uint8_t buffer_index = 2 % RASPDIF_BUFFER_COUNT;
+
+    while (g_running)
+    {
+      bool changed = false;
+      while (g_running && bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
+      {
+        struct pollfd pfds[8];
+        int nfds = snd_ctl_poll_descriptors_count(ctl);
+        if (nfds > 0 && nfds <= 8)
+        {
+          snd_ctl_poll_descriptors(ctl, pfds, (unsigned int)nfds);
+          int pr = poll(pfds, (nfds_t)nfds, 5);
+          if (pr > 0)
+          {
+            unsigned short revents = 0;
+            if (snd_ctl_poll_descriptors_revents(ctl, pfds, (unsigned int)nfds, &revents) == 0 && (revents & POLLIN))
+            {
+              aloop_drain_ctl_events(ctl);
+              aloop_state_t cur;
+              if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(&st, &cur))
+              {
+                changed = true;
+                break;
+              }
+            }
+          }
+        }
+        else
+        {
+          microsleep(5000);
+        }
+      }
+
+      if (!g_running || changed)
+        break;
+
+      rc = aloop_fill_dma_buffer(
+          pcm, ctl, dev, subdev, &st,
+          cap_fmt, cap_ch, sample_bytes, depth, raw_buf,
+          &raspdif.control.virtual->buffers[buffer_index], &block);
+
+      if (rc != 1)
+        break;
+
+      buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
+    }
+
+    // Release hw:Loopback,1,0 FIRST so playback side is immediately unlocked for next rate
+    snd_pcm_close(pcm);
+    free(raw_buf);
+    raspdif_stream_stop();
+    LOGI(TAG, "Stream stopped -> S/PDIF output off.");
+  }
+
+  aloop_ctl_write_bool(ctl, dev, subdev, "PCM Notify", false);
+  snd_ctl_close(ctl);
+  return 0;
+}
+
+/* ==================== Signals & Entry Point ==================== */
+
+static void graceful_signal_handler(int signal)
+{
+  (void)signal;
+  g_running = 0;
+}
+
+static void fatal_signal_handler(int signal)
+{
+  LOGW(TAG, "Received fatal signal %s (%d).", strsignal(signal), signal);
   raspdif_shutdown();
-
-  // Terminate
-  exit(EXIT_SUCCESS);
+  _exit(EXIT_FAILURE);
 }
 
-/**
-  @brief  Register a handler for all POSIX signals
-          that would cause termination
-
-  @param  none
-  @retval none
-*/
-void register_signal_handler()
+static void register_signal_handler(void)
 {
-  struct sigaction sa;
-  memset(&sa, 0, sizeof(sa));
+  struct sigaction sa_graceful;
+  memset(&sa_graceful, 0, sizeof(sa_graceful));
+  sa_graceful.sa_handler = &graceful_signal_handler;
+  sigaction(SIGHUP, &sa_graceful, NULL);
+  sigaction(SIGINT, &sa_graceful, NULL);
+  sigaction(SIGQUIT, &sa_graceful, NULL);
+  sigaction(SIGTERM, &sa_graceful, NULL);
 
-  sa.sa_handler = &signal_handler;
+  struct sigaction sa_fatal;
+  memset(&sa_fatal, 0, sizeof(sa_fatal));
+  sa_fatal.sa_handler = &fatal_signal_handler;
+  sigaction(SIGILL, &sa_fatal, NULL);
+  sigaction(SIGABRT, &sa_fatal, NULL);
+  sigaction(SIGFPE, &sa_fatal, NULL);
+  sigaction(SIGSEGV, &sa_fatal, NULL);
+  sigaction(SIGBUS, &sa_fatal, NULL);
 
-  // Register fatal signal handlers
-  sigaction(SIGHUP, &sa, NULL);
-  sigaction(SIGINT, &sa, NULL);
-  sigaction(SIGQUIT, &sa, NULL);
-  sigaction(SIGILL, &sa, NULL);
-  sigaction(SIGABRT, &sa, NULL);
-  sigaction(SIGFPE, &sa, NULL);
-  sigaction(SIGSEGV, &sa, NULL);
-  sigaction(SIGPIPE, &sa, NULL);
-  sigaction(SIGALRM, &sa, NULL);
-  sigaction(SIGTERM, &sa, NULL);
-  sigaction(SIGBUS, &sa, NULL);
+  signal(SIGPIPE, SIG_IGN);
 }
 
-/**
-  @brief  Main entry point
-
-  @param  argc
-  @param  argv
-  @retval none
-*/
 int main(int argc, char* argv[])
 {
   raspdif_arguments_t arguments;
   memset(&arguments, 0, sizeof(raspdif_arguments_t));
-
-  // Set default sample rate, format and keep-alive
   arguments.sample_rate = RASPDIF_DEFAULT_SAMPLE_RATE;
   arguments.format = RASPDIF_DEFAULT_FORMAT;
   arguments.keep_alive = true;
   arguments.dma_channel = -1;
 
-  // Parse command line args
   struct argp argp = {options, parse_opt, NULL, NULL};
   argp_parse(&argp, argc, argv, 0, 0, &arguments);
 
-  // Register signal handlers
   register_signal_handler();
 
-  // Increase logging level to debug if requested
   if (arguments.verbose)
     log_set_level(log_level_debug);
 
@@ -478,11 +951,6 @@ int main(int argc, char* argv[])
   LOGW(TAG, "64 bit support is experimental. Please report any issues.");
 #endif
 
-  // Initialize hardware and buffers
-  // Pi 4: channels 11-14 are DMA4 engines with a different register layout,
-  // and the kernel allocates 0-10 from the bottom up. Channel 10 (DMA Lite,
-  // plenty for S/PDIF) is the last one it would hand out; channel 5 was the
-  // fourth.
   bool is_pi4 = bcm283x_is_model_pi4();
   if (is_pi4 && arguments.dma_channel > dma_channel_10)
     LOGF(TAG, "DMA channel %d is a DMA4 channel on the Pi 4 and not supported.", arguments.dma_channel);
@@ -492,116 +960,99 @@ int main(int argc, char* argv[])
     dma_channel = (dma_channel_t)arguments.dma_channel;
   else
     dma_channel = is_pi4 ? dma_channel_10 : dma_channel_13;
-  raspdif_init(dma_channel, arguments.sample_rate);
 
-  // Allocate storage for a SPDIF block
+  raspdif_hw_init(dma_channel);
+
+  if (arguments.alsa_device != NULL)
+  {
+    int ret = run_alsa_loop(arguments.alsa_device);
+    raspdif_shutdown();
+    return ret;
+  }
+
+  /* Legacy file / stdin mode (100% backwards-compatible) */
+  spdif_sample_depth_t depth = (arguments.format == raspdif_format_s24le) ? spdif_sample_depth_24 : spdif_sample_depth_16;
   spdif_block_t block;
   memset(&block, 0, sizeof(block));
+  spdif_populate_channel_status(&block, arguments.sample_rate, depth);
 
-  // Populate each frame with channel status data
-  spdif_populate_channel_status(&block);
+  if (!raspdif_stream_configure(arguments.sample_rate))
+    LOGF(TAG, "Failed to configure PCM clock for %g Hz.", arguments.sample_rate);
 
-  // Open the target file or stdin
   FILE* file = NULL;
   if (arguments.file)
-    file = fopen(arguments.file, "r+b"); // Open with writing to prevent EOF when FIFO is empty
+    file = fopen(arguments.file, "r+b");
   else
     file = freopen(NULL, "rb", stdin);
 
-  // Failed to open file
   if (file == NULL)
     LOGF(TAG, "Unable to open file. Error: %s.", strerror(errno));
 
   LOGI(TAG, "Estimated latency: %g seconds.", (RASPDIF_BUFFER_COUNT - 1) * (RASPDIF_BUFFER_SIZE / arguments.sample_rate));
   LOGI(TAG, "Waiting for data...");
 
-  // Determine sample size in bytes
   uint8_t sample_size = (arguments.format == raspdif_format_s24le) ? 3 : sizeof(int16_t);
-
-  // Pre-load the buffers
   uint8_t buffer_index = 0;
   uint8_t samples[2 * sizeof(int32_t)] = {0};
-  while (fread(samples, sample_size, 2, file) > 0 && buffer_index < RASPDIF_BUFFER_COUNT)
+
+  while (g_running && fread(samples, sample_size, 2, file) == 2 && buffer_index < RASPDIF_BUFFER_COUNT)
   {
-    // Parse sample buffer in proper format
     int32_t sample_a = raspdif_parse_sample(arguments.format, &samples[0]);
     int32_t sample_b = raspdif_parse_sample(arguments.format, &samples[sample_size]);
-
     raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
-    bool full = raspdif_buffer_samples(buffer, &block, arguments.format, sample_a, sample_b);
-
-    if (full)
+    if (raspdif_buffer_samples(buffer, &block, depth, sample_a, sample_b))
       buffer_index++;
   }
 
-  LOGI(TAG, "Transmitting...");
-
-  // Enable DMA and PCM to start transmit
-  bcm283x_dma_enable(raspdif.dma_channel, true);
-  bcm283x_pcm_enable(true, false);
-
-  // Set stndin to nonblocking
-  fcntl(fileno(file), F_SETFL, O_NONBLOCK);
-
-  // Reset to first buffer.
-  buffer_index = 0;
-
-  // Read file until EOS. Note: files opened in r+ will not emit EOF
-  while (!feof(file))
+  if (g_running)
   {
-    if (bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
+    LOGI(TAG, "Transmitting...");
+    bcm283x_dma_enable(raspdif.dma_channel, true);
+    bcm283x_pcm_enable(true, false);
+    raspdif.stream_running = true;
+
+    fcntl(fileno(file), F_SETFL, O_NONBLOCK);
+    buffer_index = 0;
+
+    while (g_running && !feof(file))
     {
-      // If DMA is using current buffer, delay by approx 1 buffer's duration
-      microsleep(1e6 * (RASPDIF_BUFFER_SIZE / arguments.sample_rate));
-      continue;
-    }
-
-    // If read fails (or would block) pause the stream
-    if (fread(samples, sample_size, 2, file) != 2 && !feof(file))
-    {
-      LOGD(TAG, "Buffer underrun.");
-
-      // Zero fill the sample buffers for silence
-      raspdif_fill_buffers(buffer_index, &block, arguments.format, arguments.sample_rate, arguments.keep_alive);
-
-      if (arguments.pcm_disable)
+      if (bcm283x_dma_get_control_block(raspdif.dma_channel) == &raspdif.control.bus->control_blocks[buffer_index])
       {
-        bcm283x_pcm_enable(false, false);
-        LOGD(TAG, "PCM disabled.");
+        microsleep(1e6 * (RASPDIF_BUFFER_SIZE / arguments.sample_rate));
+        continue;
       }
 
-      // Wait for file to be readable
-      struct pollfd poll_list;
-      poll_list.fd = fileno(file);
-      poll_list.events = POLLIN;
-      poll(&poll_list, 1, -1);
-
-      if (arguments.pcm_disable)
+      if (fread(samples, sample_size, 2, file) != 2 && !feof(file))
       {
-        bcm283x_pcm_enable(true, false);
-        LOGD(TAG, "PCM enabled.");
+        if (!g_running)
+          break;
+        LOGD(TAG, "Buffer underrun.");
+        raspdif_fill_buffers(buffer_index, &block, depth, arguments.sample_rate, arguments.keep_alive);
+        if (arguments.pcm_disable)
+        {
+          bcm283x_pcm_enable(false, false);
+          LOGD(TAG, "PCM disabled.");
+        }
+        struct pollfd poll_list;
+        poll_list.fd = fileno(file);
+        poll_list.events = POLLIN;
+        poll(&poll_list, 1, -1);
+        if (arguments.pcm_disable && g_running)
+        {
+          bcm283x_pcm_enable(true, false);
+          LOGD(TAG, "PCM enabled.");
+        }
+        continue;
       }
 
-      // Resume read loop
-      LOGD(TAG, "Data available.");
-      continue;
+      int32_t sample_a = raspdif_parse_sample(arguments.format, &samples[0]);
+      int32_t sample_b = raspdif_parse_sample(arguments.format, &samples[sample_size]);
+      raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
+      if (raspdif_buffer_samples(buffer, &block, depth, sample_a, sample_b))
+        buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
     }
-
-    // Parse sample buffer in proper format
-    int32_t sample_a = raspdif_parse_sample(arguments.format, &samples[0]);
-    int32_t sample_b = raspdif_parse_sample(arguments.format, &samples[sample_size]);
-
-    raspdif_buffer_t* buffer = &raspdif.control.virtual->buffers[buffer_index];
-    bool full = raspdif_buffer_samples(buffer, &block, arguments.format, sample_a, sample_b);
-
-    if (full)
-      buffer_index = (buffer_index + 1) % RASPDIF_BUFFER_COUNT;
   }
 
-  // TODO How do we wait until the end of the stream
-
-  // Shutdown in a safe manner
   raspdif_shutdown();
-
   return 0;
 }

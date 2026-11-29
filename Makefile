@@ -17,7 +17,7 @@ INC_DIRS := $(shell find $(INC_BASE) -type d) /opt/vc/include
 INC_FLAGS := $(addprefix -I ,$(INC_DIRS))
 
 LDFLAGS ?= -L /opt/vc/lib
-LDLIBS ?= -lm -lpthread -lstdc++
+LDLIBS ?= -lm -lpthread -lstdc++ -lasound
 CPPFLAGS ?= $(INC_FLAGS) -MMD
 CFLAGS ?= -Wall -Wno-missing-braces
 CC = clang
