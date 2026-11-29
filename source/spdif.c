@@ -47,7 +47,7 @@ static uint64_t spdif_encode_biphase_mark(spdif_preamble_t preamble, uint32_t da
   return bmc.raw;
 }
 
-uint64_t spdif_build_subframe(spdif_subframe_t* subframe, spdif_preamble_t preamble, spdif_sample_depth_t depth, int32_t sample)
+uint64_t spdif_build_subframe_ex(spdif_subframe_t* subframe, spdif_preamble_t preamble, spdif_sample_depth_t depth, int32_t sample, bool invalid)
 {
   switch (depth)
   {
@@ -65,11 +65,16 @@ uint64_t spdif_build_subframe(spdif_subframe_t* subframe, spdif_preamble_t pream
       break;
   }
 
-  subframe->validity = 0;
+  subframe->validity = invalid ? 1 : 0;
   subframe->parity = 0;
   subframe->parity = __builtin_popcount(subframe->raw) % 2;
 
   return spdif_encode_biphase_mark(preamble, __rbit(subframe->raw));
+}
+
+uint64_t spdif_build_subframe(spdif_subframe_t* subframe, spdif_preamble_t preamble, spdif_sample_depth_t depth, int32_t sample)
+{
+  return spdif_build_subframe_ex(subframe, preamble, depth, sample, false);
 }
 
 static uint8_t spdif_sample_rate_code(double sample_rate_hz)
