@@ -312,6 +312,17 @@ static bool raspdif_buffer_samples(raspdif_buffer_t* buffer, spdif_block_t* bloc
 }
 
 static raspdif_buffer_t g_preroll_cache[RASPDIF_BUFFER_COUNT];
+static raspdif_buffer_t g_encode_cache;
+
+// ARM64 /dev/mem (O_SYNC) is Device Memory: use aligned 32-bit stores instead of glibc NEON memcpy
+static void raspdif_copy_to_dma(raspdif_buffer_t* dma_dst, const raspdif_buffer_t* src)
+{
+  volatile uint32_t* d = (volatile uint32_t*)dma_dst;
+  const uint32_t* s = (const uint32_t*)src;
+  size_t words = sizeof(raspdif_buffer_t) / sizeof(uint32_t);
+  for (size_t i = 0; i < words; i++)
+    d[i] = s[i];
+}
 
 static void raspdif_fill_buffer_mem(raspdif_buffer_t* dst, uint8_t slot, spdif_block_t* block, spdif_sample_depth_t depth, bool invalid)
 {
@@ -334,7 +345,7 @@ static void raspdif_fill_buffer_mem(raspdif_buffer_t* dst, uint8_t slot, spdif_b
 static void raspdif_fill_silent_slot(uint8_t slot, spdif_block_t* block, spdif_sample_depth_t depth, bool invalid)
 {
   raspdif_fill_buffer_mem(&g_preroll_cache[slot], slot, block, depth, invalid);
-  memcpy(&raspdif.control.virtual->buffers[slot], &g_preroll_cache[slot], sizeof(raspdif_buffer_t));
+  raspdif_copy_to_dma(&raspdif.control.virtual->buffers[slot], &g_preroll_cache[slot]);
 }
 
 static int32_t raspdif_parse_sample(raspdif_format_t format, const uint8_t* buffer)
@@ -489,6 +500,21 @@ static int aloop_ctl_write_bool(snd_ctl_t* ctl, unsigned int dev, unsigned int s
   snd_ctl_elem_id_set_name(id, name);
   snd_ctl_elem_value_set_id(val, id);
   snd_ctl_elem_value_set_boolean(val, 0, v ? 1 : 0);
+  return snd_ctl_elem_write(ctl, val);
+}
+
+static int aloop_ctl_write_int(snd_ctl_t* ctl, unsigned int dev, unsigned int subdev, const char* name, long v)
+{
+  snd_ctl_elem_id_t* id;
+  snd_ctl_elem_value_t* val;
+  snd_ctl_elem_id_alloca(&id);
+  snd_ctl_elem_value_alloca(&val);
+  snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_PCM);
+  snd_ctl_elem_id_set_device(id, dev);
+  snd_ctl_elem_id_set_subdevice(id, subdev);
+  snd_ctl_elem_id_set_name(id, name);
+  snd_ctl_elem_value_set_id(val, id);
+  snd_ctl_elem_value_set_integer(val, 0, v);
   return snd_ctl_elem_write(ctl, val);
 }
 
@@ -712,13 +738,13 @@ static bool raspdif_lock_carrier(
     return false;
   }
 
-  memcpy(&raspdif.control.virtual->buffers[0], &g_preroll_cache[0], sizeof(raspdif_buffer_t));
+  raspdif_copy_to_dma(&raspdif.control.virtual->buffers[0], &g_preroll_cache[0]);
   bcm283x_dma_enable(raspdif.dma_channel, true);
   microsleep(100);
   bcm283x_pcm_enable(true, false);
 
   for (uint8_t b = 1; b < RASPDIF_BUFFER_COUNT; b++)
-    memcpy(&raspdif.control.virtual->buffers[b], &g_preroll_cache[b], sizeof(raspdif_buffer_t));
+    raspdif_copy_to_dma(&raspdif.control.virtual->buffers[b], &g_preroll_cache[b]);
   raspdif.stream_running = true;
   *carrier_active = true;
   *carrier_rate = rate;
@@ -785,7 +811,7 @@ static int aloop_open_capture(const char* pcm_name, const aloop_state_t* st,
   }
 
   snd_pcm_uframes_t period = 512;
-  snd_pcm_uframes_t buffer_frames = 8192;
+  snd_pcm_uframes_t buffer_frames = 16384;
   snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, 0);
   snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer_frames);
 
@@ -1060,6 +1086,13 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
       LOGF(TAG, "Out of memory allocating ALSA capture buffer.");
     }
 
+    // Reset snd-aloop rate shift to nominal 100000 (1.00000x) at stream start
+    long current_shift = 100000L;
+    aloop_ctl_write_int(ctl, dev, subdev, "PCM Rate Shift 100000", current_shift);
+    double pll_integral = 0.0;
+    int64_t avail_sum = 0;
+    int avail_cnt = 0;
+
     // 3) Read first buffer while DMA plays digital zero, then encode into safe upcoming slot
     uint32_t fade_total = (st.rate * ALOOP_FADE_IN_MS) / 1000U;
     uint32_t fade_pos = 0;
@@ -1074,12 +1107,13 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
 
       aloop_encode_raw_buffer(
           raw_buf, cap_fmt, cap_ch, sample_bytes, depth,
-          &raspdif.control.virtual->buffers[buffer_index], &block,
+          &g_encode_cache, &block,
           &fade_pos, fade_total);
+      raspdif_copy_to_dma(&raspdif.control.virtual->buffers[buffer_index], &g_encode_cache);
 
       buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
 
-      // 4) Steady-state bit-perfect streaming loop
+      // 4) Steady-state bit-perfect streaming loop with snd-aloop clock-drift PLL & DMA collision guard
       while (g_running)
       {
         bool changed = false;
@@ -1115,21 +1149,70 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
         if (!g_running || changed)
           break;
 
+        // Measure ALSA capture fill level and gently discipline snd-aloop timer to Pi PCM hardware clock
+        snd_pcm_sframes_t av = snd_pcm_avail(pcm);
+        if (av >= 0)
+        {
+          avail_sum += av;
+          avail_cnt++;
+          if (avail_cnt >= 20)
+          {
+            double avg_avail = (double)avail_sum / (double)avail_cnt;
+            avail_sum = 0;
+            avail_cnt = 0;
+            // In Linux aloop.c: byte_pos = (100000 * x) / (HZ * rate_shift)
+            // avg_avail > 4096 (aloop too fast) -> shift > 100000 (slower)
+            // avg_avail < 4096 (aloop too slow) -> shift < 100000 (faster)
+            double err = (avg_avail - 4096.0) / 4096.0;
+            pll_integral += err * 2.0;
+            if (pll_integral > 150.0)
+              pll_integral = 150.0;
+            else if (pll_integral < -150.0)
+              pll_integral = -150.0;
+            long desired_shift = 100000L + (long)llround(err * 60.0 + pll_integral);
+            if (desired_shift < 99800L)
+              desired_shift = 99800L;
+            else if (desired_shift > 100200L)
+              desired_shift = 100200L;
+            if (desired_shift != current_shift)
+            {
+              if (aloop_ctl_write_int(ctl, dev, subdev, "PCM Rate Shift 100000", desired_shift) == 0)
+              {
+                current_shift = desired_shift;
+                LOGD(TAG, "ALSA PLL: avg_avail=%.0f -> rate_shift=%ld", avg_avail, current_shift);
+              }
+            }
+          }
+        }
+
         rc = aloop_read_raw_buffer(pcm, ctl, dev, subdev, &st, cap_ch, sample_bytes, raw_buf);
         if (rc != 1)
           break;
 
+        // DMA collision guard: never overwrite the buffer currently transmitted by DMA!
+        uint8_t dma_now = raspdif_get_dma_buffer_index();
+        if (dma_now == buffer_index)
+        {
+          buffer_index = (uint8_t)((dma_now + 2) % RASPDIF_BUFFER_COUNT);
+          LOGD(TAG, "DMA resync after stall -> jumped to safe buffer slot %u.", buffer_index);
+        }
+
+        raspdif.frame_index = (uint8_t)((buffer_index * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
+        raspdif.buffer_pos = 0;
+
         aloop_encode_raw_buffer(
             raw_buf, cap_fmt, cap_ch, sample_bytes, depth,
-            &raspdif.control.virtual->buffers[buffer_index], &block,
+            &g_encode_cache, &block,
             &fade_pos, fade_total);
+        raspdif_copy_to_dma(&raspdif.control.virtual->buffers[buffer_index], &g_encode_cache);
 
         buffer_index = (uint8_t)((buffer_index + 1) % RASPDIF_BUFFER_COUNT);
       }
     }
 
-    // Release hw:Loopback,1,0 FIRST so playback side is immediately unlocked for next rate
+    // Release hw:Loopback,1,0 FIRST and restore nominal rate shift
     snd_pcm_close(pcm);
+    aloop_ctl_write_int(ctl, dev, subdev, "PCM Rate Shift 100000", 100000L);
     free(raw_buf);
 
     if (disable_on_idle || !g_running)
