@@ -44,6 +44,7 @@ static struct
 } raspdif;
 
 static volatile sig_atomic_t g_running = 1;
+static double g_clock_ppm = 0.0;
 
 typedef struct raspdif_arguments_t
 {
@@ -55,6 +56,7 @@ typedef struct raspdif_arguments_t
   bool rate_specified;
   int dma_channel; // -1 = model default
   double sample_rate;
+  double clock_ppm;
   raspdif_format_t format;
 } raspdif_arguments_t;
 
@@ -69,6 +71,7 @@ static struct argp_option options[] = {
   {"no-keep-alive", 'k', 0, 0, "Don't send silent noise during underrun (file/stdin mode)."},
   {"disable-pcm-on-idle", 'd', 0, 0, "Disable S/PDIF carrier on idle/underrun instead of keeping digital-zero lock."},
   {"dma-channel", 'c', "CHANNEL", 0, "DMA channel to use. Default: 10 on Pi 4, 13 otherwise"},
+  {"clock-ppm", 'p', "PPM", 0, "Pi quartz crystal calibration offset in ppm (positive if crystal runs fast). Default: 0"},
   {"verbose", 'v', 0, 0, "Enable debug messages."},
   {0},
 };
@@ -108,6 +111,18 @@ static error_t parse_opt(int key, char* arg, struct argp_state* state)
     case 'd':
       arguments->pcm_disable = true;
       break;
+    case 'p':
+    {
+      char* end = NULL;
+      double ppm = strtod(arg, &end);
+      if (end == arg || *end != '\0' || ppm < -500.0 || ppm > 500.0)
+      {
+        LOGF(TAG, "Invalid clock calibration '%s' (expected -500..500 ppm)", arg);
+        return EINVAL;
+      }
+      arguments->clock_ppm = ppm;
+      break;
+    }
     case 'c':
     {
       char* end = NULL;
@@ -213,7 +228,7 @@ static void raspdif_hw_init(dma_channel_t dma_channel)
 static bool raspdif_stream_configure(double sample_rate_hz)
 {
   double spdif_clock = sample_rate_hz * 64.0 * 2.0;
-  double pll_freq_hz = bcm283x_is_model_pi4() ? 750e6 : 500e6;
+  double pll_freq_hz = (bcm283x_is_model_pi4() ? 750e6 : 500e6) * (1.0 + g_clock_ppm * 1e-6);
   double divisor = pll_freq_hz / spdif_clock;
   double divi_d = 0.0;
   double divf_d = round(4096.0 * modf(divisor, &divi_d));
@@ -236,8 +251,8 @@ static bool raspdif_stream_configure(double sample_rate_hz)
   bcm283x_dma_reset(raspdif.dma_channel);
   bcm283x_dma_set_control_block(raspdif.dma_channel, raspdif.control.bus->control_blocks);
 
-  LOGD(TAG, "Calculated SPDIF clock %g Hz for %g Hz (DIVI=%u, DIVF=%u).",
-       spdif_clock, sample_rate_hz, (unsigned int)divi_d, (unsigned int)divf_d);
+  LOGD(TAG, "Calculated SPDIF clock %g Hz for %g Hz (DIVI=%u, DIVF=%u, cal=%+.1f ppm).",
+       spdif_clock, sample_rate_hz, (unsigned int)divi_d, (unsigned int)divf_d, g_clock_ppm);
 
   clock_configuration_t clock_config;
   clock_config.source = clock_source_plld;
@@ -905,7 +920,7 @@ static int aloop_read_raw_buffer(
       if (aloop_read_state(ctl, dev, subdev, &cur) == 0 && aloop_state_changed(expected, &cur))
         return 0;
 
-      LOGD(TAG, "ALSA capture recover (%s).", snd_strerror((int)n));
+      LOGW(TAG, "ALSA capture recover (%s).", snd_strerror((int)n));
       if (snd_pcm_recover(pcm, (int)n, 1) < 0)
         return 0;
       continue;
@@ -1092,6 +1107,7 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
     double pll_integral = 0.0;
     int64_t avail_sum = 0;
     int avail_cnt = 0;
+    bool pll_initialized = false;
 
     // 3) Read first buffer while DMA plays digital zero, then encode into safe upcoming slot
     uint32_t fade_total = (st.rate * ALOOP_FADE_IN_MS) / 1000U;
@@ -1178,10 +1194,15 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
             {
               if (aloop_ctl_write_int(ctl, dev, subdev, "PCM Rate Shift 100000", desired_shift) == 0)
               {
+                long prev_shift = current_shift;
                 current_shift = desired_shift;
-                LOGD(TAG, "ALSA PLL: avg_avail=%.0f -> rate_shift=%ld", avg_avail, current_shift);
+                if (pll_initialized && (desired_shift - prev_shift <= -10))
+                  LOGW(TAG, "ALSA PLL sudden drop: avg_avail=%.0f -> rate_shift=%ld (was %ld)", avg_avail, current_shift, prev_shift);
+                else
+                  LOGD(TAG, "ALSA PLL: avg_avail=%.0f -> rate_shift=%ld", avg_avail, current_shift);
               }
             }
+            pll_initialized = true;
           }
         }
 
@@ -1194,7 +1215,7 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
         if (dma_now == buffer_index)
         {
           buffer_index = (uint8_t)((dma_now + 2) % RASPDIF_BUFFER_COUNT);
-          LOGD(TAG, "DMA resync after stall -> jumped to safe buffer slot %u.", buffer_index);
+          LOGW(TAG, "DMA resync after stall -> jumped to safe buffer slot %u.", buffer_index);
         }
 
         raspdif.frame_index = (uint8_t)((buffer_index * RASPDIF_BUFFER_SIZE) % SPDIF_FRAME_COUNT);
@@ -1273,6 +1294,8 @@ static void register_signal_handler(void)
 
 int main(int argc, char* argv[])
 {
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  setvbuf(stderr, NULL, _IOLBF, 0);
   raspdif_arguments_t arguments;
   memset(&arguments, 0, sizeof(raspdif_arguments_t));
   arguments.sample_rate = RASPDIF_DEFAULT_SAMPLE_RATE;
@@ -1287,6 +1310,10 @@ int main(int argc, char* argv[])
 
   if (arguments.verbose)
     log_set_level(log_level_debug);
+
+  g_clock_ppm = arguments.clock_ppm;
+  if (g_clock_ppm != 0.0)
+    LOGI(TAG, "Quartz clock calibration active: %+.1f ppm.", g_clock_ppm);
 
 #ifdef TARGET_64BIT
   LOGW(TAG, "64 bit support is experimental. Please report any issues.");
