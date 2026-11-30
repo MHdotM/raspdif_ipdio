@@ -1,199 +1,73 @@
-# raspdif - Raspberry Pi S/PDIF
-S/PDIF audio output on Raspberry Pi without a HAT.
+# raspdif_ipdio
 
-raspdif accepts 16 or 24 bit PCM samples from stdin, a file, or a FIFO (named pipe). Samples are encoded and transmitted as S/PDIF data on GPIO21 (Pin 40 on J8). For older boards without a 40-pin header, see [here](#Alternate-GPIO).
+Bit-perfect software S/PDIF output on Raspberry Pi (**GPIO 21 / Pin 40**) with **native ALSA `snd-aloop` auto-rate switching**, **DVD-player idle carrier lock**, **bit-perfect clock-drift PLL**, and **quartz crystal calibration**.
 
-**Table Of Contents**
-- [Building](#building)
-- [Arguments](#arguments)
-- [ALSA Configuration](#alsa-configuration)
-- [Manual Usage](#manual-usage)
-- [Signal Levels](#signal-levels)
-- [Alternate GPIO](#alternate-gpio)
-- [TOSLINK Optical Output](#toslink-optical-output)
-- [Similar Projects](#similar-projects)
+Fork of [`mill1000/raspdif`](https://github.com/mill1000/raspdif), extended for the **`dnt IPdio mini` HiFi DAB+ / Webradio Hybrid Tuner** ([`MHdotM/IPdio_bridge`](https://github.com/MHdotM/IPdio_bridge)).
 
-## Building
-### Prerequisites
-* Raspberry Pi 1, 2, 3 or 4. The Raspberry Pi 5 has a different SOC architecture and is not currently supported.
-* clang - Tested against `clang version 3.8.1-24+rpi1` and `clang version 11.0.1-2+rpi1`.
-* 32-bit Raspberry Pi OS (64-bit support is experimental).
+## Features
 
-Install necessary packages
-```
-sudo apt-get install build-essential clang git
-```
+- **Native ALSA `snd-aloop` capture (`--alsa hw:Loopback,1,0`)**: Eliminates `arecord` pipes and fixed-rate resampling completely.
+- **Automatic sample-rate & bit-depth switching**: Follows `snd-aloop` `PCM Notify` events (`22.05`–`192 kHz`, `16`/`24-bit` IEC 60958-3 Channel Status) with native `S16_LE`, `S24_3LE`, `S24_LE`, `S32_LE`, and `FLOAT_LE` support.
+- **Click-free IEC 60958 lock-in**: Uses the IEC 60958 validity bit (`V=1` hardware DAC mute) during a 180 ms preroll, RAM pre-encoded fast switchover (~0.25 ms gap), and a 15 ms signal-triggered fade-in (100% bit-perfect thereafter).
+- **Idle carrier lock (default)**: Keeps the S/PDIF carrier locked with pure digital zeros during zapping for 0 ms instant starts on same-rate streams (disable with `-d`).
+- **Bit-perfect clock-drift PLL + DMA collision guard**: Disciplines `snd-aloop` via `PCM Rate Shift 100000` (critically damped PI controller) to match the Raspberry Pi hardware PCM clock without resampling, paired with ARM64-safe DMA transfers (`O_SYNC` `/dev/mem`).
+- **Quartz crystal calibration (`--clock-ppm <PPM>`)**: Compensates the Raspberry Pi `PLLD` quartz offset to ~±1 ppm accuracy.
+- **Backwards-compatible**: Legacy `stdin` / file mode (`-i`, `-r`, `-f`) continues to work unchanged.
 
-Just run make. No configuration right now.
-```
+## Hardware
+
+S/PDIF output is generated on **GPIO 21 (Header Pin 40)** at 3.3 V logic level:
+- **Optical (TOSLINK)**: Drive a 3.3 V TOSLINK transmitter module (e.g. TOTX147 / PLT133) directly from Pin 40.
+- **Coaxial (75 Ω)**: Use a simple resistor voltage divider + decoupling capacitor to bring 3.3 V down to ~0.5 Vpp:
+
+![S/PDIF Coax Voltage Divider](./raspdif_divider.png)
+
+## Build & Install (Raspberry Pi OS / Debian ARM64 & 32-bit)
+
+```bash
+apt update && apt install -y clang libasound2-dev make git
+git clone https://github.com/MHdotM/raspdif_ipdio.git
+cd raspdif_ipdio
 make
-```
-Install to default location (`/usr/local/bin`)
-```
-sudo make install
+make install
 ```
 
-## ALSA Configuration
-ALSA can be configured to use raspdif in a seamless manner. Any application that supports ALSA will output via raspdif. It also allows access to other ALSA plugins like `softvol`. 
+### Enable `snd-aloop` & Systemd Service
 
-First, a PCM device is defined that outputs raw samples to a FIFO. This [example configuration](asound.conf) can be used in either `/etc/asound.conf` for system wide configuration or `~/.asoundrc` for user configuration.
-```
-pcm.!default {
-  type plug
-  slave.pcm "raspdif"
-}
-
-pcm.raspdif {
-  type plug
-  slave {
-    pcm {
-      type file
-      file "/tmp/spdif_fifo"
-      format "raw"
-      slave.pcm null
-    }
-    rate 44100
-    format S16_LE
-    channels 2
-  }
-  hint {
-    description "S/PDIF output via raspdif FIFO"
-  }
-}
+```bash
+echo "snd-aloop" > /etc/modules-load.d/raspdif.conf
+modprobe snd-aloop
+cp asound.conf /etc/asound.conf
+cp raspdif.service /etc/systemd/system/raspdif.service
+systemctl daemon-reload
+systemctl enable --now raspdif.service
 ```
 
-A raspdif device should now be visible with `aplay -L`.
-```
-$ aplay -L
-null
-    Discard all samples (playback) or generate zero samples (capture)
-default
-raspdif
-    S/PDIF output via raspdif FIFO
-```
+Any ALSA application playing to `default` (or `hw:Loopback,0,0`) will now output bit-perfect S/PDIF on Pin 40 with automatic sample-rate switching.
 
-Next, create a raspdif service that monitors the FIFO. This minimal [systemd service](raspdif.service) does a decent job.
-```
-[Unit]
-Description=raspdif
-After=syslog.service
+## CLI Options
 
-[Service]
-ExecStartPre=/usr/bin/rm -f /tmp/spdif_fifo
-ExecStartPre=/usr/bin/mkfifo /tmp/spdif_fifo -m 777
-ExecStart=/usr/local/bin/raspdif --input /tmp/spdif_fifo
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=raspdif
+| Option | Description |
+| --- | --- |
+| `-a, --alsa DEVICE` | Direct ALSA `snd-aloop` capture mode (e.g. `hw:Loopback,1,0`) |
+| `-p, --clock-ppm PPM` | Pi quartz calibration offset in ppm (`-500`..`+500`, positive if crystal runs fast) |
+| `-r, --rate RATE` | Sample rate (stdin/file mode) or initial idle carrier rate (`--alsa` mode, default `48000`) |
+| `-f, --format FORMAT` | `s16le` or `s24le` (stdin/file mode only) |
+| `-d, --disable-pcm-on-idle` | Turn off S/PDIF carrier when idle instead of digital-zero lock |
+| `-c, --dma-channel N` | DMA channel (default `10` on Pi 4, `13` otherwise) |
+| `-v, --verbose` | Enable debug logging |
 
-[Install]
-WantedBy=multi-user.target
+## Optional: Calibrating Your Pi Quartz (`--clock-ppm`)
+
+After ~10 minutes of continuous 48 kHz playback (with NTP synced), inspect the settled `snd-aloop` PLL shift:
+
+```bash
+amixer -c Loopback contents | awk '/^numid=57,/{p=3} p>0{print; p--}'
 ```
 
-Copy `raspdif.service` to `/etc/systemd/system` and run the following.
-```
-sudo systemctl daemon-reload
-sudo systemctl enable raspdif.service
-sudo systemctl start raspdif.service
-```
+Each step below `100000` equals `+10 ppm` (crystal running fast); each step above `100000` equals `-10 ppm` (crystal running slow).
+For example, if it settles around `99999` (`~+10..11 ppm`), add `--clock-ppm 11` to `ExecStart` in `/etc/systemd/system/raspdif.service` and restart the service so `PCM Rate Shift 100000` locks straight onto `100000`.
 
-Playback is now as simple as `aplay some_wav_file.wav` or `gst-play-1.0 some_media_file.flac`.
+## Credits & License
 
-## Optional Arguments
-Check `raspdif --help` for additional optional arguments to tweak behavior.
-```
-Usage: raspdif [OPTION...]
-
-  -d, --disable-pcm-on-idle  Disable PCM during underrun.
-  -f, --format=FORMAT        Set audio sample format to s16le or s24le.
-                             Default: s16le
-  -i, --input=INPUT_FILE     Read data from file instead of stdin.
-  -k, --no-keep-alive        Don't send silent noise during underrun.
-  -r, --rate=RATE            Set audio sample rate. Default: 44.1 kHz
-  -v, --verbose              Enable debug messages.
-  -?, --help                 Give this help list
-      --usage                Give a short usage message
-  -V, --version              Print program version
-
-Mandatory or optional arguments to long options are also mandatory or optional
-for any corresponding short options.
-
-Report bugs to https://github.com/mill1000/raspdif/issues.
-```
-
-## Manual Usage
-### Monitor a FIFO
-raspdif can monitor a FIFO and transmit samples written to it. Silence is output if there is no data in the FIFO.
-
-```
-mkfifo /tmp/spdif_fifo
-sudo raspdif --input /tmp/spdif_fifo
-```
-
-Now provide PCM data to to the FIFO in some matter.
-
-#### Examples
-Configure [gmrender-resurrect](https://github.com/hzeller/gmrender-resurrect) to output to the FIFO.
-```
-gmediarender --gstout-audiopipe 'audioresample ! audio/x-raw, rate=44100,format=S16LE ! filesink location=/tmp/spdif_fifo'
-```
-
-or construct a gstreamer pipeline manually that outputs to the FIFO.
-```
-gst-launch-1.0 uridecodebin uri="file://some_audio_file.flac" ! audioconvert ! audioresample ! audio/x-raw, rate=441
-00,format=S16LE ! filesink location=/tmp/spdif_fifo
-```
-
-FFMPEG can also write directly to the FIFO.
-```
-ffmpeg -i some_audio_file.flac -f s16le -acodec pcm_s16le -ar 44100 /tmp/spdif_fifo
-```
-
-### Play a file directly
-raspdif can play a file directly. Files must be raw PCM in S16LE or S24LE format.
-```
-sudo raspdif --input ~/some_pcm_file.pcm
-```
-
-### Pipe data via stdin
-```
-ffmpeg -i some_audio_file.flac -f s16le -acodec pcm_s16le -ar 44100 - | sudo raspdif
-```
-
-### Set the sample rate
-raspdif defaults to a sample rate of 44.1 kHz. Alternate sample rates can be specified on the command line with the `--rate` option. Rates up to 192 kHz have been tested successfully.
-
-### Set the sample format
-raspdif supports 16 or 24 bit PCM samples. Use the `--format` option to select between `s16le` and `s24le`.
-
-## Signal Levels
-S/PDIF specification calls for .5 V Vpp when 75 Ohm is connected across the output. To achieve these level from the Raspberry Pi's nominal 3.3 V signaling a simple resistive divider can be build with a 390 Ohm resister is series with the output.
-
-![Resistive Divider](raspdif_divider.png)
-
-However, my DAC and receiver have not had an issue receiving the full 3.3 V signal. Use at your own risk.
-
-## Alternate GPIO
-raspdif can be reconfigured to output on GPIO31 instead of the default GPIO21. For Rev 2 boards, GPIO31 is located on the P5 header.
-
-To reconfigure for GPIO31 the following changes need to be made.
-```diff
-  gpio_configuration_t gpioConfig;
-  gpioConfig.eventDetect = gpio_event_detect_none;
--  gpioConfig.function = gpio_function_af0;
-+  gpioConfig.function = gpio_function_af2;
-  gpioConfig.pull = gpio_pull_no_change;
--  gpioConfigureMask(1 << 21 , &gpioConfig);
-+  gpioConfigureMask(1 << 31 , &gpioConfig);
-```
-
-Thanks to @marcoalexcampos0 for digging into this and testing.
-
-## TOSLINK Optical Output
-Thanks to @tlalexander.
-> I have discovered that if you hook up a red LED and a resistor (I used about 600 ohms) to the output pin and ground, this works for optical audio output.
-
-## Similar Projects
-The following is a collection of similar or related projects to raspdif.
-* [kiffie/rpi-i2s-spdif](https://github.com/kiffie/rpi-i2s-spdif) - The OG kernel module for software S/PDIF on Raspberry Pis.
-* [ehb/rpi-gpio-spdif](https://github.com/ehb/rpi-gpio-spdif) - S/PDIF via a device tree overlay and an ALSA plugin.
+Based on [`mill1000/raspdif`](https://github.com/mill1000/raspdif). See [`LICENSE.md`](./LICENSE.md).

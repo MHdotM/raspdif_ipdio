@@ -1,15 +1,19 @@
 [Unit]
-Description=raspdif
-After=syslog.service
+Description=raspdif Software S/PDIF Output (ALSA Auto-Rate)
+After=sound.target
+StartLimitIntervalSec=0
 
 [Service]
-ExecStartPre=/usr/bin/rm -f /tmp/spdif_fifo
-ExecStartPre=/usr/bin/mkfifo /tmp/spdif_fifo -m 777
-ExecStart=/usr/local/bin/raspdif --input /tmp/spdif_fifo
+Type=simple
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=50
+# Optional per-Pi quartz calibration: add --clock-ppm <PPM> (e.g. --clock-ppm 11)
+ExecStart=/usr/local/bin/raspdif --alsa hw:Loopback,1,0
+Restart=always
+RestartSec=1
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=raspdif
-PrivateTmp=no
 
 [Install]
 WantedBy=multi-user.target
