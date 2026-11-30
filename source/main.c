@@ -1164,12 +1164,12 @@ static int run_alsa_loop(const char* alsa_spec, bool disable_on_idle, unsigned i
             // avg_avail > 4096 (aloop too fast) -> shift > 100000 (slower)
             // avg_avail < 4096 (aloop too slow) -> shift < 100000 (faster)
             double err = (avg_avail - 4096.0) / 4096.0;
-            pll_integral += err * 2.0;
+            pll_integral += err * 0.05;
             if (pll_integral > 150.0)
               pll_integral = 150.0;
             else if (pll_integral < -150.0)
               pll_integral = -150.0;
-            long desired_shift = 100000L + (long)llround(err * 60.0 + pll_integral);
+            long desired_shift = 100000L + (long)llround(err * 50.0 + pll_integral);
             if (desired_shift < 99800L)
               desired_shift = 99800L;
             else if (desired_shift > 100200L)
